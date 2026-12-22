@@ -1,0 +1,76 @@
+name: APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: apk
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Rozpakuj najnowszy ZIP
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then echo "Brak ZIP, buduję obecne pliki"; exit 0; fi
+          Z=$(for f in "${zips[@]}"; do echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -n 1 | cut -d' ' -f2-)
+          echo "Rozpakowuję: $Z"
+          unzip -oq "$Z" -d /tmp/z
+          G=$(find /tmp/z -name build.gradle -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -z "$G" ] || [ ! -d "$(dirname "$G")/src" ]; then echo "::error::W ZIP nie ma projektu aplikacji"; exit 1; fi
+          D=$(dirname "$G")
+          rm -rf "$D/.github" src docs
+          cp -a "$D"/. .
+          rm -f -- *.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Aktualizacja z $Z"
+            git pull --rebase
+            git push
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Buduj APK
+        run: gradle assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Pokaż błędy
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          {
+            echo '### Błędy (skopiuj i wklej)'
+            echo '```'
+            grep -E '^e:|error:|What went wrong|Could not' -A3 build.log | head -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Opublikuj APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/outputs/apk/debug/*.apk KinoGlass.apk
+          cp KinoGlass.apk app.apk
+          gh release create "v${{ github.run_number }}-${{ github.run_attempt }}" app.apk KinoGlass.apk \
+            --latest --target "$(git rev-parse HEAD)" \
+            --title "Kino Glass ${{ github.run_number }}" --notes "Pobierz KinoGlass.apk"
