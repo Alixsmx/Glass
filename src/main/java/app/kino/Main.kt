@@ -29,7 +29,7 @@ import java.net.URL
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
-data class Video(val uri: Uri, val name: String, val size: Long)
+data class Video(val uri: Uri, val name: String, val size: Long, val duration: Long = 0)
 private const val FAV = "Ulubione"
 
 class Main : Activity() {
@@ -61,6 +61,9 @@ class Main : Activity() {
   private var speed = 1f
   private var queue = listOf<Video>()
   private var locked = false
+  private var auto = false
+  private lateinit var bar: GlassView
+  private lateinit var action: ImageView
   private var zoom = false
   private lateinit var video: PlayerView
   private val web by lazy { Web(this) }
@@ -111,24 +114,21 @@ class Main : Activity() {
     speed = speeds[opt("speed", 2)]
     player.addListener(object : Player.Listener {
       override fun onPlaybackStateChanged(state: Int) {
-        if (state == Player.STATE_ENDED && opt("next") == 1) step(1)
+        if (state == Player.STATE_ENDED && (auto || opt("next") == 1)) step(1)
       }
       override fun onPlayerError(error: PlaybackException) = toast("Nie można odtworzyć tego filmu lub linku")
     })
     val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
     page = GlassSource(this).apply { setBackgroundColor(Color.BLACK) }
     header = text("Filmy", 26f).apply { gravity = Gravity.START }
-    grid = GridView(this).apply { numColumns = opt("cols", 1) + 1; horizontalSpacing = dp(8); verticalSpacing = dp(8); clipToPadding = false; setPadding(dp(8), 0, dp(8), dp(90)) }
+    grid = GridView(this).apply { numColumns = columns(); horizontalSpacing = dp(8); verticalSpacing = dp(8); clipToPadding = false; setPadding(dp(8), dp(88), dp(8), dp(90)); selector = android.graphics.drawable.ColorDrawable(0) }
     glow.gradientRadius = dp(300).toFloat(); glow.colors = intArrayOf(glowColor, 0)
     page.addView(View(this).apply { background = glow }, lp(-1, dp(300)))
-    page.addView(LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(LinearLayout(context).apply {
-      addView(header, LinearLayout.LayoutParams(0, -2, 1f)); addView(text("⚙", 24f) { settings() }.also { press(it) })
-    }); addView(grid, -1, -1) })
-    root.addView(page)
+    page.addView(grid)
     lens = View(this).apply { background = round(0x2EFFFFFF, 26) }
     val tabs = FrameLayout(this).apply {
       addView(lens, FrameLayout.LayoutParams(0, -1).apply { setMargins(dp(5), dp(5), dp(5), dp(5)) })
-      addView(row(tabButton("Filmy", R.drawable.ic_nav_home_fill, 0), tabButton("Albumy", R.drawable.ic_menu_folder, 1), tabButton(FAV, R.drawable.ic_meetune_heart, 2), tabButton("Link", R.drawable.ic_transcript_copy, 3)), -1, -1)
+      addView(row(tabButton("Filmy", R.drawable.ic_nav_home_fill, 0), tabButton("Playlisty", R.drawable.ic_menu_folder, 1), tabButton(FAV, R.drawable.ic_meetune_heart, 2), tabButton("Link", R.drawable.ic_transcript_copy, 3)), -1, -1)
       addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
         val w = v.width / 4 - dp(10)
         if (lens.layoutParams.width != w) post { lens.layoutParams.width = w; lens.requestLayout(); lens.translationX = tab * v.width / 4f }
@@ -136,6 +136,17 @@ class Main : Activity() {
     }
     nav = GlassView(this).apply { addView(tabs, -1, -1); setSource(page) }
     root.addView(nav, lp(-1, dp(64), Gravity.BOTTOM, dp(12)))
+    action = icon(R.drawable.ic_meetune_play) { album?.let { playlistMenu(it) } }.apply { visibility = View.GONE }
+    bar = GlassView(this).apply {
+      addView(LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(6), 0)
+        background = gradient(dp(24).toFloat(), 0x557C5CFF, 0x2220B8A6, 0x33FF4F7B)
+        addView(header, LinearLayout.LayoutParams(0, -2, 1f)); addView(action, dp(52), dp(56))
+        addView(icon(R.drawable.ic_settings) { settings() }, dp(52), dp(56))
+      }, -1, -1)
+      setSource(page)
+    }
+    root.addView(bar, lp(-1, dp(68), Gravity.TOP, dp(8)))
     root.addView(buildPlayer())
     setContentView(root)
     val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
@@ -151,12 +162,12 @@ class Main : Activity() {
   }
   private fun linkDialog(prefill: String? = null) {
     val clip = getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString()
-    val input = EditText(this).apply { hint = "https://…"; setText(find(prefill) ?: find(clip) ?: "") }
-    fun url() = find(input.text.toString()).also { if (it == null) toast("To nie jest poprawny link") }
-    AlertDialog.Builder(this).setTitle("Wklej link do filmu").setView(input)
-      .setPositiveButton("▶ Odtwórz") { _, _ -> url()?.let { web.resolve(it, false) } }
-      .setNeutralButton("⬇ Pobierz") { _, _ -> url()?.let { web.resolve(it, true) } }
-      .setNegativeButton("Anuluj", null).show()
+    val input = EditText(this).apply { hint = "https://…"; setSingleLine(); setTextColor(Color.WHITE); setText(find(prefill) ?: find(clip) ?: "") }
+    sheet("Film z linku", listOf("▶  Odtwórz", "⬇  Pobierz", "🌐  Przeglądarka z blokadą reklam"), header = input) { i ->
+      val url = find(input.text.toString())
+      if (i == 2) web.browse(url ?: "https://duckduckgo.com") else if (url == null) toast("To nie jest poprawny link") else web.resolve(url, i == 1)
+      null
+    }
   }
   private fun find(t: String?) = t?.let { Regex("https?://\\S+").find(it)?.value }
 
@@ -190,26 +201,32 @@ class Main : Activity() {
   }
 
   private fun settings() {
-    fun on(k: String, d: Int = 0) = if (opt(k, d) == 1) "tak" else "nie"
-    val rows = listOf(
-      "Przewijanie: ${skips[opt("skip", 1)]} s", "Przytrzymanie: ${holds[opt("hold", 1)]}×", "Domyślna prędkość: ${speeds[opt("speed", 2)]}×",
-      "Wznawianie: ${on("resume", 1)}", "Automatyczny obraz w obrazie: ${on("pip", 1)}", "Powtarzanie: ${on("loop")}",
-      "Następny film automatycznie: ${on("next")}", "Gesty jasność/głośność: ${on("swipe", 1)}",
-      "Kolumny: ${opt("cols", 1) + 1}", "Sortowanie: ${listOf("najnowsze", "nazwa", "rozmiar")[opt("sort")]}")
     val keys = listOf("skip" to 1, "hold" to 1, "speed" to 2, "resume" to 1, "pip" to 1, "loop" to 0, "next" to 0, "swipe" to 1, "cols" to 1, "sort" to 0)
     val sizes = listOf(skips.size, holds.size, speeds.size, 2, 2, 2, 2, 2, 3, 3)
-    AlertDialog.Builder(this).setTitle("Ustawienia").setItems(rows.toTypedArray()) { _, i ->
+    fun value(i: Int): String {
+      val x = opt(keys[i].first, keys[i].second)
+      return when (i) { 0 -> "${skips[x]} s"; 1 -> "${holds[x]}×"; 2 -> "${speeds[x]}×"; 8 -> "${x + 1}"
+        9 -> listOf("najnowsze", "nazwa", "rozmiar")[x]; else -> if (x == 1) "Włączone" else "Wyłączone" }
+    }
+    sheet("Ustawienia", listOf("⏩  Przewijanie", "👆  Przytrzymanie", "🚀  Domyślna prędkość", "⏯  Wznawianie", "⧉  Automatyczne okienko",
+      "🔁  Powtarzanie", "⏭  Następny automatycznie", "🔆  Gesty jasność/głośność", "▦  Kolumny", "↕  Sortowanie"), List(10) { value(it) }) { i ->
       val (k, d) = keys[i]
       prefs.edit().putInt(k, (opt(k, d) + 1) % sizes[i]).apply()
-      speed = speeds[opt("speed", 2)]; grid.numColumns = opt("cols", 1) + 1; load(); settings()
-    }.setPositiveButton("Gotowe", null).show()
+      speed = speeds[opt("speed", 2)]; grid.numColumns = columns(); if (i >= 8) load()
+      value(i)
+    }
+  }
+
+  private fun columns() = (opt("cols", 1) + 1) * if (resources.configuration.orientation == 2) 2 else 1
+  override fun onConfigurationChanged(config: android.content.res.Configuration) {
+    super.onConfigurationChanged(config); grid.numColumns = columns()
   }
 
   private fun sleepTimer() {
     val m = listOf(0, 15, 30, 60)
-    AlertDialog.Builder(this).setItems(arrayOf("Wyłącz", "15 min", "30 min", "60 min")) { _, i ->
-      ui.removeCallbacks(sleep); if (i > 0) ui.postDelayed(sleep, m[i] * 60_000L)
-    }.show()
+    sheet("Wyłącznik czasowy", listOf("Wyłącz", "15 min", "30 min", "60 min")) { i ->
+      ui.removeCallbacks(sleep); if (i > 0) ui.postDelayed(sleep, m[i] * 60_000L); null
+    }
   }
 
   private fun buildPlayer(): View {
@@ -305,8 +322,8 @@ class Main : Activity() {
 
   private fun load() {
     val list = mutableListOf<Video>()
-    contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, arrayOf("_id", "_display_name", "_size"), null, null, "date_added DESC")?.use {
-      while (it.moveToNext()) list += Video(ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, it.getLong(0)), it.getString(1) ?: "film", it.getLong(2))
+    contentResolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, arrayOf("_id", "_display_name", "_size", "duration"), null, null, "date_added DESC")?.use {
+      while (it.moveToNext()) list += Video(ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, it.getLong(0)), it.getString(1) ?: "film", it.getLong(2), it.getLong(3))
     }
     videos = when (opt("sort")) { 1 -> list.sortedBy { it.name.lowercase() }; 2 -> list.sortedByDescending { it.size }; else -> list }
     show(tab, album)
@@ -318,7 +335,7 @@ class Main : Activity() {
   private fun show(t: Int, open: String? = null) {
     if (t == 3) return linkDialog()
     tab = t; album = open
-    header.text = open ?: listOf("Filmy", "Albumy", FAV)[t]
+    header.text = open ?: listOf("Filmy", "Playlisty", FAV)[t]
     lens.animate().translationX(t * (nav.width / 4f)).setInterpolator(OvershootInterpolator(1.2f)).setDuration(420).start()
     ValueAnimator.ofArgb(glowColor, intArrayOf(0x557C5CFF, 0x5520B8A6, 0x55FF4F7B)[t]).apply {
       duration = 450; addUpdateListener { glowColor = it.animatedValue as Int; glow.colors = intArrayOf(glowColor, 0) }; start()
@@ -331,13 +348,8 @@ class Main : Activity() {
       }, 0.08f)
       grid.scheduleLayoutAnimation()
     }
-    if (t == 1 && open == null) {
-      val n = names()
-      grid.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, n.map { "📁 $it (${items(it).size})" })
-      grid.setOnItemClickListener { _, _, i, _ -> show(1, n[i]) }
-      grid.setOnItemLongClickListener(null)
-      return
-    }
+    action.visibility = if (t == 1 && open != null) View.VISIBLE else View.GONE
+    if (t == 1 && open == null) { showPlaylists(); return }
     val filter = if (t == 2) FAV else open
     val list = if (filter == null) videos else videos.filter { it.uri.toString() in items(filter) }
     grid.adapter = object : BaseAdapter() {
@@ -347,12 +359,19 @@ class Main : Activity() {
       override fun getView(i: Int, old: View?, parent: ViewGroup): View {
         val cell = old as? LinearLayout ?: LinearLayout(this@Main).apply {
           orientation = LinearLayout.VERTICAL
-          addView(ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = round(0xFF111111.toInt(), 18); clipToOutline = true }, -1, dp(110))
-          addView(text("", 13f).apply { maxLines = 1 })
+          addView(FrameLayout(context).apply {
+            background = round(0xFF111111.toInt(), 20); clipToOutline = true
+            addView(ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }, -1, -1)
+            addView(text("", 11f).apply { background = round(0xB0000000.toInt(), 10); setPadding(dp(7), dp(2), dp(7), dp(2)) },
+              lp(-2, -2, Gravity.BOTTOM or Gravity.END, dp(7)))
+          }, -1, dp(112))
+          addView(text("", 13f).apply { setSingleLine(); ellipsize = android.text.TextUtils.TruncateAt.END })
         }
-        val image = cell.getChildAt(0) as ImageView
+        val frame = cell.getChildAt(0) as FrameLayout
+        val image = frame.getChildAt(0) as ImageView
+        (frame.getChildAt(1) as TextView).text = clock(list[i].duration)
         val uri = list[i].uri
-        (cell.getChildAt(1) as TextView).text = list[i].name
+        (cell.getChildAt(1) as TextView).text = list[i].name.substringBeforeLast('.')
         image.tag = uri; image.setImageDrawable(null)
         thumbs.execute {
           val bitmap = runCatching { contentResolver.loadThumbnail(uri, Size(400, 240), null) }.getOrNull()
@@ -361,13 +380,64 @@ class Main : Activity() {
         return cell
       }
     }
-    grid.setOnItemClickListener { _, _, i, _ -> queue = list; open(list[i]) }
+    grid.setOnItemClickListener { _, _, i, _ -> auto = false; queue = list; open(list[i]) }
     grid.setOnItemLongClickListener { _, _, i, _ ->
       if (filter != null) toggle(filter, list[i]) else addToAlbum(list[i])
       true
     }
   }
   private val thumbs = java.util.concurrent.Executors.newFixedThreadPool(2)
+
+  private fun showPlaylists() {
+    val n = names()
+    grid.adapter = object : BaseAdapter() {
+      override fun getCount() = n.size + 1
+      override fun getItem(i: Int) = i
+      override fun getItemId(i: Int) = i.toLong()
+      override fun getView(i: Int, old: View?, parent: ViewGroup): View = text(
+        if (i == n.size) "＋\nNowa playlista" else "${if (n[i] == FAV) "♥" else "♫"}\n${n[i]}\n${items(n[i]).size} filmów", 16f).apply {
+        val color = listOf(0xFF7C5CFF, 0xFF20B8A6, 0xFFFF4F7B, 0xFFFFA23A)[i % 4].toInt()
+        background = gradient(dp(26).toFloat(), color and 0x99FFFFFF.toInt(), 0x22FFFFFF, 0x11000000).apply { setStroke(dp(1), 0x40FFFFFF) }
+        layoutParams = AbsListView.LayoutParams(-1, dp(140))
+      }
+    }
+    grid.setOnItemClickListener { _, _, i, _ -> if (i == n.size) newPlaylist(null) else show(1, n[i]) }
+    grid.setOnItemLongClickListener { _, _, i, _ -> if (i < n.size) playlistMenu(n[i]); true }
+  }
+
+  private fun askName(title: String, done: (String) -> Unit) {
+    val input = EditText(this).apply { hint = "Nazwa"; setSingleLine(); setTextColor(Color.WHITE) }
+    sheet(title, listOf("Zapisz"), header = input) {
+      val name = input.text.toString().trim()
+      if (name.isNotEmpty() && name !in names()) done(name) else toast("Wpisz nową nazwę")
+      null
+    }
+  }
+
+  private fun saveNames(set: Set<String>) = prefs.edit().putStringSet("albums", set).apply()
+
+  private fun newPlaylist(v: Video?) = askName("Nowa playlista") {
+    saveNames(prefs.getStringSet("albums", emptySet())!! + it)
+    if (v != null) toggle(it, v) else show(tab, album)
+  }
+
+  private fun playlistMenu(name: String) {
+    val options = mutableListOf("▶  Odtwórz wszystko", "🔀  Odtwórz losowo")
+    if (name != FAV) options += listOf("✏  Zmień nazwę", "🗑  Usuń playlistę")
+    sheet(name, options) { i ->
+      val list = videos.filter { it.uri.toString() in items(name) }
+      val others = prefs.getStringSet("albums", emptySet())!! - name
+      when (i) {
+        0, 1 -> if (list.isEmpty()) toast("Playlista jest pusta") else { queue = if (i == 1) list.shuffled() else list; auto = true; open(queue[0]) }
+        2 -> askName("Zmień nazwę") { new ->
+          prefs.edit().putStringSet("a:$new", items(name).toSet()).remove("a:$name").apply()
+          saveNames(others + new); show(1)
+        }
+        else -> sheet("Usunąć „$name”?", listOf("Usuń (filmy zostają)")) { saveNames(others); prefs.edit().remove("a:$name").apply(); show(1); null }
+      }
+      null
+    }
+  }
 
   private fun toggle(name: String, v: Video) {
     if (v.size < 0) return toast("Albumy działają dla plików z telefonu")
@@ -380,19 +450,12 @@ class Main : Activity() {
   }
 
   private fun addToAlbum(v: Video) {
+    if (v.size < 0) return toast("Playlisty działają dla plików z telefonu")
     val n = names()
-    AlertDialog.Builder(this).setTitle("Album").setItems((n + "➕ Nowy album").toTypedArray()) { _, i ->
-      if (i < n.size) toggle(n[i], v) else {
-        val input = EditText(this)
-        AlertDialog.Builder(this).setTitle("Nazwa albumu").setView(input).setPositiveButton("OK") { _, _ ->
-          val name = input.text.toString().trim()
-          if (name.isNotEmpty()) {
-            prefs.edit().putStringSet("albums", prefs.getStringSet("albums", emptySet())!! + name - FAV).apply()
-            if (v.uri.toString() !in items(name)) toggle(name, v)
-          }
-        }.show()
-      }
-    }.show()
+    sheet("Dodaj do playlisty", n + "➕  Nowa playlista", n.map { if (v.uri.toString() in items(it)) "✓" else "＋" }) { i ->
+      if (i < n.size) toggle(n[i], v) else newPlaylist(v)
+      null
+    }
   }
 
   private fun savePosition() {
@@ -425,7 +488,7 @@ class Main : Activity() {
   }
 
   private fun pickSpeed() {
-    AlertDialog.Builder(this).setItems(speeds.map { "$it×" }.toTypedArray()) { _, i -> speed = speeds[i]; player.setPlaybackSpeed(speed) }.show()
+    sheet("Prędkość", speeds.map { "$it×" }) { i -> speed = speeds[i]; player.setPlaybackSpeed(speed); null }
   }
 
   private fun pip() {
@@ -435,6 +498,7 @@ class Main : Activity() {
   override fun onPictureInPictureModeChanged(pip: Boolean, config: android.content.res.Configuration) {
     super.onPictureInPictureModeChanged(pip, config)
     nav.visibility = if (pip) View.GONE else View.VISIBLE
+    bar.visibility = nav.visibility
     if (current != null) { setMini(false); controls(!pip) }
   }
 

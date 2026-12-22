@@ -1,6 +1,14 @@
 package app.kino
 
 import android.app.AlertDialog
+import android.app.Dialog
+import android.graphics.Color
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.content.ContentValues
 import android.media.*
 import android.provider.MediaStore
@@ -30,6 +38,20 @@ private fun choice(url: String, number: Int, referer: String?): Choice {
   val ext = file.substringAfterLast('.', "mp4").lowercase()
   return Choice("$number. ${ext.uppercase()} – ${file.takeLast(40)}", url, ext = ext, referer = referer)
 }
+
+private val ADS = listOf("doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com", "adservice.google.com",
+  "amazon-adsystem.com", "adnxs.com", "taboola.com", "outbrain.com", "popads.net", "popcash.net", "propellerads.com", "onclickads.net",
+  "exoclick.com", "exosrv.com", "juicyads.com", "adsterra.com", "hilltopads.net", "mgid.com", "criteo.com", "criteo.net", "pubmatic.com",
+  "rubiconproject.com", "openx.net", "scorecardresearch.com", "adform.net", "smartadserver.com", "trafficjunky.net", "monetag.com",
+  "highperformanceformat.com", "imasdk.googleapis.com")
+
+private fun isAd(url: String): Boolean {
+  val host = android.net.Uri.parse(url).host ?: return false
+  return ADS.any { host == it || host.endsWith(".$it") }
+}
+
+private const val SCAN = """(function(){var a=[];document.querySelectorAll('video,video source').forEach(function(v){a.push(v.currentSrc||v.src||'')});performance.getEntriesByType('resource').forEach(function(e){if(/\.(mp4|m3u8|webm|mpd)(\?|$)/i.test(e.name))a.push(e.name)});return a})()"""
+private const val HIDE = """(function(){if(window.kg)return;window.kg=1;var s=document.createElement('style');s.textContent='.adsbygoogle,ins.adsbygoogle,[id^="google_ads"],[id^="div-gpt-ad"],iframe[src*="doubleclick"],.ad-banner,.ad-container,.advertisement{display:none!important}';document.documentElement.appendChild(s)})()"""
 
 private object Http : Downloader() {
   override fun execute(request: Request): Response {
@@ -70,8 +92,8 @@ class Web(private val app: Main) {
           info.name to sorted.toList()
         }
       }.onSuccess { (title, list) -> app.runOnUiThread {
-        if (!app.isFinishing) { if (list.isEmpty()) browse(page, download) else pick(page, title, list, download) }
-      } }.onFailure { app.runOnUiThread { if (!app.isFinishing) browse(page, download) }; toast("Otwieram stronę: ${it.message}") }
+        if (!app.isFinishing) { if (list.isEmpty()) browse(page) else pick(page, title, list, download) }
+      } }.onFailure { app.runOnUiThread { if (!app.isFinishing) browse(page) }; toast("Otwieram stronę: ${it.message}") }
     }
   }
 
@@ -92,35 +114,84 @@ class Web(private val app: Main) {
       .filter { it.startsWith("http") && MEDIA.containsMatchIn(it) }.distinct().take(20).toList()
   }
 
-  private fun browse(page: String, download: Boolean) {
+  fun browse(page: String) {
     val found = linkedSetOf<String>()
+    var block = true
+    var blocked = 0
+    val dp = app.resources.displayMetrics.density
     val view = WebView(app)
-    view.settings.javaScriptEnabled = true; view.settings.domStorageEnabled = true
+    view.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; setSupportMultipleWindows(true)
+      useWideViewPort = true; loadWithOverviewMode = true; builtInZoomControls = true; displayZoomControls = false }
+    CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
+    fun add(url: String) { if (url.startsWith("http") && !isAd(url)) synchronized(found) { found.add(url) } }
     view.webViewClient = object : WebViewClient() {
       override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
-        if (MEDIA.containsMatchIn(url)) synchronized(found) { found.add(url) }
+        if (block && !request.isForMainFrame && isAd(url)) { blocked++; return WebResourceResponse("text/plain", "utf-8", "".byteInputStream()) }
+        val path = url.substringBefore('?').lowercase()
+        val ranged = request.requestHeaders.keys.any { it.equals("Range", true) } && listOf(".ts", ".m4s", ".jpg", ".png").none { path.endsWith(it) }
+        if (MEDIA.containsMatchIn(url) || ranged) add(url)
         return null
       }
+      override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
+        val url = request.url.toString()
+        return !url.startsWith("http") || (block && isAd(url))
+      }
     }
-    val holder = FrameLayout(app).apply { addView(view, -1, (resources.displayMetrics.heightPixels * 0.6).toInt()) }
-    val dialog = AlertDialog.Builder(app).setTitle("Włącz film na stronie, potem „Użyj”").setView(holder)
-      .setPositiveButton("Użyj", null).setNegativeButton("Zamknij", null).create()
-    dialog.setOnDismissListener { view.destroy() }
+    val progress = ProgressBar(app, null, android.R.attr.progressBarStyleHorizontal)
+    view.webChromeClient = object : WebChromeClient() {
+      override fun onProgressChanged(v: WebView, p: Int) { progress.progress = p; progress.visibility = if (p == 100) View.INVISIBLE else View.VISIBLE }
+      override fun onCreateWindow(v: WebView, dialog: Boolean, gesture: Boolean, message: android.os.Message) = false
+    }
+    val dialog = Dialog(app, android.R.style.Theme_Material_NoActionBar)
+    fun button(label: String, click: (TextView) -> Unit) = TextView(app).apply {
+      text = label; textSize = 12f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setOnClickListener { click(this) }
+    }
+    val play = button("▶\nOdtwórz") { }
+    val save = button("⬇\nPobierz") { }
+    fun use(download: Boolean) {
+      val urls = synchronized(found) { found.toList() }.sortedBy { if (it.substringBefore('?').endsWith(".mp4")) 0 else 1 }
+      if (urls.isEmpty()) return toast("Najpierw włącz film na stronie")
+      val title = view.title ?: "film"; val current = view.url ?: page
+      dialog.dismiss(); pick(current, title, urls.mapIndexed { n, u -> choice(u, n + 1, current) }, download)
+    }
+    play.setOnClickListener { use(false) }; save.setOnClickListener { use(true) }
+    val buttons = LinearLayout(app).apply {
+      background = gradient(28 * dp, 0xFF2A2150.toInt(), 0xFF15151C.toInt(), 0xFF102E2C.toInt()).apply { setStroke(dp.toInt(), 0x40FFFFFF) }
+      listOf(button("◀\nWstecz") { if (view.canGoBack()) view.goBack() else dialog.dismiss() }, button("⟳\nOdśwież") { view.reload() },
+        button("🛡\nReklamy: stop") { block = !block; it.text = if (block) "🛡\nReklamy: stop" else "🛡\nWyłączony"; view.reload() },
+        play, save, button("✕\nZamknij") { dialog.dismiss() }).forEach { addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
+    }
+    val layout = LinearLayout(app).apply {
+      orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
+      addView(progress, -1, (4 * dp).toInt()); addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+      addView(buttons, LinearLayout.LayoutParams(-1, (64 * dp).toInt()).apply { val m = (8 * dp).toInt(); setMargins(m, m, m, m) })
+    }
+    val poll = object : Runnable {
+      override fun run() {
+        view.evaluateJavascript(SCAN) { result ->
+          runCatching { val a = org.json.JSONArray(result); for (n in 0 until a.length()) add(a.optString(n)) }
+        }
+        if (block) view.evaluateJavascript(HIDE, null)
+        val count = synchronized(found) { found.size }
+        play.text = "▶\nOdtwórz ($count)"; save.text = "⬇\nPobierz ($count)"
+        view.postDelayed(this, 1000)
+      }
+    }
+    dialog.setContentView(layout)
+    dialog.setOnKeyListener { _, key, event ->
+      if (key == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && view.canGoBack()) { view.goBack(); true } else false
+    }
+    dialog.setOnDismissListener { view.removeCallbacks(poll); view.destroy() }
     dialog.show()
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-      val list = synchronized(found) { found.toList() }.mapIndexed { n, u -> choice(u, n + 1, page) }
-      if (list.isEmpty()) toast("Jeszcze nie wykryto filmu. Uruchom go na stronie.")
-      else { val title = view.title ?: "film"; dialog.dismiss(); pick(page, title, list, download) }
-    }
-    view.loadUrl(page)
+    layout.alpha = 0f; layout.translationY = 120 * dp; layout.animate().alpha(1f).translationY(0f).setDuration(300).start()
+    view.loadUrl(page); view.post(poll)
   }
 
   private fun pick(page: String, title: String, list: List<Choice>, download: Boolean) {
     fun go(c: Choice) = if (download) download(title, c) else app.playLink(page, title, c.url, c.audio, c.referer)
     if (list.size == 1) return go(list[0])
-    AlertDialog.Builder(app).setTitle(if (download) "Jakość pobierania" else "Jakość")
-      .setItems(list.map { it.label }.toTypedArray()) { _, i -> go(list[i]) }.show()
+    app.sheet(if (download) "Jakość pobierania" else "Jakość", list.map { it.label }) { i -> go(list[i]); null }
   }
 
   private fun download(title: String, c: Choice) {
