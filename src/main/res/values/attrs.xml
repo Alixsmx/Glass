@@ -1,0 +1,9 @@
+<resources><declare-styleable name="GlassView">
+<attr name="glassCornerRadius" format="dimension"/>
+<attr name="glassFadeBottom" format="dimension"/>
+<attr name="glassLiquid" format="boolean"/>
+<attr name="glassMaxWidth" format="dimension"/>
+<attr name="glassOnGlass" format="boolean"/>
+<attr name="glassTint" format="color"/>
+<attr name="glassTopBar" format="boolean"/>
+</declare-styleable></resources>

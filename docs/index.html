@@ -1,0 +1,8 @@
+<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kino Glass</title>
+<style>body{margin:0;background:#000;color:#fff;font:16px system-ui;text-align:center;padding:16px}video{width:100%;max-height:70vh;border-radius:24px}a{display:block;max-width:400px;margin:12px auto;padding:16px;border-radius:32px;background:#ffffff1f;border:1px solid #ffffff55;color:#fff;text-decoration:none;backdrop-filter:blur(12px)}</style>
+<h2>Kino Glass</h2><p id="m">Ten link wygasł albo jest niepoprawny.</p><video id="v" controls playsinline hidden></video><a id="d" hidden>⬇ Pobierz film</a><a id="app">📱 Pobierz aplikację</a>
+<script>
+const u=location.hash.slice(1),user=location.hostname.split('.')[0],repo=location.pathname.split('/')[1]
+app.href=`https://github.com/${user}/${repo}/releases/latest/download/app.apk`
+if(/^https:\/\/litter\.catbox\.moe\/[\w.-]+$/.test(u)){v.src=d.href=u;v.hidden=d.hidden=false;m.hidden=true;v.onerror=()=>{m.hidden=false;v.hidden=d.hidden=true}}
+</script>
