@@ -17,7 +17,7 @@ import androidx.recyclerview.widget.RecyclerView
 import java.util.concurrent.Executors
 
 const val MP4 = 1; const val GIF = 2; const val OTHER = 3
-data class Video(val uri: Uri, val name: String, val size: Long, val duration: Long = 0, val kind: Int = MP4, val mine: Boolean = false) {
+data class Video(val uri: Uri, val name: String, val size: Long, val duration: Long = 0, val kind: Int = MP4, val mine: Boolean = false, val shape: String = "") {
   val title get() = name.substringBeforeLast('.').replace('_', ' ').trim().ifEmpty { "Film" }
 }
 
@@ -148,7 +148,7 @@ class Library(private val app: Main, private val tap: (Item) -> Unit, private va
     when (x) {
       is Item.Resume -> { cell.name.text = x.video.title; val left = (x.video.duration - x.position) / 60000
         cell.info.text = if (left < 1) "Zostało mniej niż minuta" else "Zostało $left min"; cell.thumb!!.progress = x.position / x.video.duration.toFloat(); image(cell, x.video.uri) }
-      is Item.Clip -> { cell.name.text = x.video.title; cell.info.text = size(x.video.size); cell.thumb!!.tagText = if (x.video.kind == GIF) "GIF" else Player.clock(x.video.duration); cell.thumb.picked = x.picked; cell.itemView.isSelected = x.picked == true; cell.thumb.progress = x.progress; cell.thumb.empty = R.drawable.i_film; image(cell, x.video.uri) }
+      is Item.Clip -> { cell.name.text = x.video.title; cell.info.text = if (x.video.shape.isEmpty()) size(x.video.size) else x.video.shape; cell.thumb!!.tagText = if (x.video.kind == GIF) "GIF · ${size(x.video.size)}" else Player.clock(x.video.duration); cell.thumb.picked = x.picked; cell.itemView.isSelected = x.picked == true; cell.thumb.progress = x.progress; cell.thumb.empty = R.drawable.i_film; image(cell, x.video.uri) }
       is Item.Album -> { cell.name.text = x.name; cell.info.text = films(x.count); cell.thumb!!.picked = null; cell.thumb.tagText = ""; cell.thumb.progress = 0f
         cell.thumb.empty = if (x.name == FAV) R.drawable.i_heart else R.drawable.i_playlist; image(cell, x.cover) }
       is Item.Add -> { cell.name.text = "Nowa playlista"; cell.info.text = "Utwórz"; cell.thumb!!.picked = null; cell.thumb.tagText = ""; cell.thumb.progress = 0f; cell.thumb.empty = R.drawable.i_plus; image(cell, null) }
@@ -157,7 +157,7 @@ class Library(private val app: Main, private val tap: (Item) -> Unit, private va
     }
   }
   private fun image(cell: Cell, uri: Uri?) { thumbs.into(cell.thumb!!, uri); cell.thumb.invalidate() }
-  companion object { fun size(b: Long) = if (b >= 1_000_000_000) "%.1f GB".format(b / 1e9).replace('.', ',') else "${(b / 1e6).toInt().coerceAtLeast(if (b > 0) 1 else 0)} MB"
+  companion object { fun size(b: Long) = if (b >= 1_000_000_000) "%.1f GB".format(b / 1e9).replace('.', ',') else if (b in 1..999_999) "${(b / 1000).coerceAtLeast(1)} KB" else "${(b / 1e6).toInt()} MB"
     fun files(n: Int) = if (n == 1) "plik" else if (n % 10 in 2..4 && n % 100 !in 12..14) "pliki" else "plików" }
   private fun films(n: Int) = "$n " + if (n == 1) "film" else if (n % 10 in 2..4 && n % 100 !in 12..14) "filmy" else "filmów"
 }

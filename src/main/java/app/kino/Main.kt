@@ -2,10 +2,13 @@ package app.kino
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.*
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.hardware.biometrics.BiometricManager.Authenticators
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
@@ -26,6 +29,8 @@ import kotlin.concurrent.thread
 const val FAV = "Ulubione"
 private val KINDS = listOf("Wszystko", "MP4", "GIF", "Inne", "Pobrane")
 private val SORTS = listOf("Najnowsze", "Nazwa", "Rozmiar", "Długość", "Najstarsze")
+private const val BIN = 1; private const val SAFE = 2
+private val ROOMS = listOf("", "Kosz", "Prywatne")
 private val LOOKS = listOf("Szkło", "AMOLED", "Kolor")
 
 @UnstableApi
@@ -40,6 +45,8 @@ class Main : Activity() {
   private lateinit var kinds: GlassView
   private lateinit var tools: GlassView
   private lateinit var eraser: TextView
+  private lateinit var undo: View
+  private lateinit var usual: List<View>
   private lateinit var root: FrameLayout
   private lateinit var grid: RecyclerView
   private lateinit var library: Library
@@ -60,6 +67,9 @@ class Main : Activity() {
   private lateinit var pill: TextView
   private var videos = listOf<Video>(); private var loaded = false
   private var kind = 0; private val picks = LinkedHashSet<String>(); private var picking = false; private var only: List<String>? = null; private var doomed = listOf<Video>()
+  /** Kosz albo folder prywatny otwarty zamiast listy filmów, a inside to jego zawartość. */
+  private var room = 0; private var inside = listOf<Video>(); private val pool get() = if (room > 0) inside else videos
+  private var wipe = false; private var moving = mapOf<Video, File>(); private var shownNow = false; private var later: (() -> Unit)? = null
   private var update: Update? = null; private var percent: Int? = null; private var apk: File? = null
   private var tab = 0; private var album: String? = null; private var searching = false; private var scrolled = 0
   private val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
@@ -116,10 +126,11 @@ class Main : Activity() {
     fun tool(icon: Int, name: String, tint: Int = TEXT, click: () -> Unit) = label(name, 11f, tint, 1).apply {
       gravity = Gravity.CENTER; setCompoundDrawables(null, getDrawable(icon)!!.mutate().apply { setTint(tint); setBounds(0, 0, dp(22), dp(22)) }, null, null); compoundDrawablePadding = dp(4); setPadding(0, dp(11), 0, dp(9)); press(this); contentDescription = name; setOnClickListener { click() } }
     eraser = tool(R.drawable.i_trash, "Usuń", DANGER) { chosen()?.let { delete(it) } }.apply { contentDescription = "Usuń zaznaczone" }
+    undo = tool(R.drawable.i_undo, "Przywróć") { chosen()?.let { restore(it) } }.apply { visibility = View.GONE }
+    usual = listOf(tool(R.drawable.i_playlist, "Playlista") { chosen()?.let { addAll(it) } }, tool(R.drawable.i_share, "Wyślij") { chosen()?.let { share(it) } }, tool(R.drawable.i_lock, "Prywatne") { chosen()?.let { hide(it) } })
     tools = glass(page, 32f, LinearLayout(this).apply {
       setPadding(dp(6), 0, dp(6), 0); layoutParams = FrameLayout.LayoutParams(-1, -1)
-      listOf(tool(R.drawable.i_select, "Wszystkie") { val all = visible().map { it.uri.toString() }; if (picks.containsAll(all)) picks.clear() else picks += all; marked() },
-        tool(R.drawable.i_playlist, "Do playlisty") { chosen()?.let { addAll(it) } }, tool(R.drawable.i_share, "Wyślij") { chosen()?.let { share(it) } }, eraser).forEach { addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
+      listOf(tool(R.drawable.i_select, "Wszystkie") { val all = visible().map { it.uri.toString() }; if (picks.containsAll(all)) picks.clear() else picks += all; marked() }, *usual.toTypedArray(), undo, eraser).forEach { addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
     }).apply { visibility = View.GONE; isClickable = true }; root.addView(tools, box(-1, dp(64), Gravity.BOTTOM))
     root.addView(gif.view, -1, -1); root.addView(web.view, -1, -1); root.addView(player.view, FrameLayout.LayoutParams(-1, -1))
     pill = label("", 14f, TEXT, 1).apply { isSingleLine = false; maxLines = 2; gravity = Gravity.CENTER; background = round(if (light) 0xF5FFFFFF.toInt() else 0xF0222228.toInt(), dpf(22f)).apply { setStroke(dp(1), if (light) 0x1F000000 else 0x26FFFFFF) }; setPadding(dp(18), dp(11), dp(18), dp(11)); elevation = dpf(20f); visibility = View.GONE }
@@ -228,13 +239,13 @@ class Main : Activity() {
   // ---- lista ----
   fun reload() { if (allowed || Build.VERSION.SDK_INT >= 34) thread {
     val list = ArrayList<Pair<Long, Video>>()
-    fun read(base: Uri, gifs: Boolean) = runCatching { contentResolver.query(base, arrayOf("_id", "_display_name", "_size", "date_added", "mime_type", "relative_path") + if (gifs) emptyArray() else arrayOf("duration"), if (gifs) "mime_type='image/gif'" else null, null, "date_added DESC")?.use {
+    fun read(base: Uri, gifs: Boolean) = runCatching { contentResolver.query(base, arrayOf("_id", "_display_name", "_size", "date_added", "mime_type", "relative_path") + if (gifs) arrayOf("width", "height") else arrayOf("duration"), if (gifs) "mime_type='image/gif'" else null, null, "date_added DESC")?.use {
       while (it.moveToNext()) { val name = it.getString(1) ?: "film"; val path = it.getString(5) ?: ""
-        list += it.getLong(3) to Video(ContentUris.withAppendedId(base, it.getLong(0)), name, it.getLong(2), if (gifs) 0 else it.getLong(6), if (gifs) GIF else if (it.getString(4) == "video/mp4") MP4 else OTHER, "KinoGlass" in path || "FH odtwarzacz" in path) }
+        list += it.getLong(3) to Video(ContentUris.withAppendedId(base, it.getLong(0)), name, it.getLong(2), if (gifs) 0 else it.getLong(6), if (gifs) GIF else if (it.getString(4) == "video/mp4") MP4 else OTHER, "KinoGlass" in path || "FH odtwarzacz" in path, if (gifs && it.getInt(6) > 0) "${it.getInt(6)} × ${it.getInt(7)}" else "") }
     } }.isSuccess
     val ok = read(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, false); read( // bez zgody na zdjęcia widać tylko GIF-y zrobione tutaj
       MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
-    runOnUiThread { if (ok && !isDestroyed) { videos = list.sortedByDescending { it.first }.map { it.second }; loaded = true; if (picking) { picks.retainAll(videos.mapTo(HashSet()) { it.uri.toString() }); marked() } else { heads(); show() } } }
+    runOnUiThread { if (ok && !isDestroyed) { videos = list.sortedByDescending { it.first }.map { it.second }; loaded = true; if (room > 0) return@runOnUiThread; if (picking) { picks.retainAll(videos.mapTo(HashSet()) { it.uri.toString() }); marked() } else { heads(); show() } } }
   } }
   fun refresh() { if (::library.isInitialized && !isDestroyed) { player.refresh(); show() } }
   private fun names() = listOf(FAV) + prefs.getStringSet("albums", emptySet())!!.sorted()
@@ -242,6 +253,7 @@ class Main : Activity() {
   private fun position(v: Video) = prefs.getLong("p:${v.uri}", 0)
   private fun clip(v: Video) = Item.Clip(v, if (v.duration > 0) (position(v) / v.duration.toFloat()).coerceIn(0f, 1f) else 0f, if (picking) v.uri.toString() in picks else null)
   private fun visible(): List<Video> {
+    if (room > 0) { val q = search.text.toString().trim().lowercase(); return inside.filter { !searching || q.isEmpty() || q in it.title.lowercase() } }
     only?.let { keys -> val at = keys.withIndex().associate { it.value to it.index }; return videos.filter { it.uri.toString() in at }.sortedBy { at[it.uri.toString()] } }
     val filter = if (tab == 2) FAV else album; val own = filter?.let { items(it) }; val q = search.text.toString().trim().lowercase()
     val list = videos.filter { (own == null || it.uri.toString() in own) && (tab != 0 || kind == 0 || (if (kind == 4) it.mine else it.kind == kind)) && (!searching || q.isEmpty() || q in it.title.lowercase()) }
@@ -250,8 +262,8 @@ class Main : Activity() {
 
   private fun go(t: Int, open: String? = null) {
     if (picking) pick(false); if (searching) find(false)
-    if (t == tab && open == album) { grid.smoothScrollToPosition(0); return }
-    tab = t; album = open; tabs.select(t); heads()
+    if (t == tab && open == album && room == 0) { grid.smoothScrollToPosition(0); return }
+    empty(); tab = t; album = open; tabs.select(t); heads()
     grid.animate().cancel(); grid.alpha = 0f; grid.translationY = dpf(14f)
     show { grid.scrollToPosition(0); grid.animate().alpha(1f).translationY(0f).setInterpolator(EASE).setDuration(260).start() }
   }
@@ -259,8 +271,10 @@ class Main : Activity() {
   private fun heads() {
     fun show(v: View, on: Boolean) { v.visibility = if (on) View.VISIBLE else View.GONE }
     free.text = runCatching { "Wolne ${Library.size(StatFs(Environment.getExternalStorageDirectory().path).availableBytes)}" }.getOrDefault("")
-    title.text = if (picking) "Zaznaczono ${picks.size}" else album ?: listOf("Filmy", "Playlisty", FAV)[tab]
-    show(names, picking || !searching); show(free, tab == 0 && !picking && only == null && free.text.isNotEmpty()); show(search, searching && !picking); show(buttons, !picking && !searching); show(back, picking || searching || album != null); show(kinds, tab == 0 && only == null)
+    if (room > 0) free.text = if (room == BIN) "Znika samo po 30 dniach" else "Widoczne tylko tutaj"
+    show(undo, room > 0); usual.forEach { show(it, room == 0) }
+    title.text = if (picking) "Zaznaczono ${picks.size}" else if (room > 0) ROOMS[room] else album ?: listOf("Filmy", "Playlisty", FAV)[tab]
+    show(names, picking || !searching); show(free, tab == 0 && !picking && only == null && free.text.isNotEmpty()); show(search, searching && !picking); show(buttons, !picking && !searching); show(back, picking || searching || album != null || room > 0); show(kinds, tab == 0 && only == null && room == 0)
     show(action, tab != 1 || album != null); action.setImageResource(if (album == null) R.drawable.i_select else R.drawable.i_more); action.contentDescription = if (album == null) "Zaznacz" else "Opcje playlisty"
     place()
   }
@@ -268,35 +282,117 @@ class Main : Activity() {
   private fun pick(on: Boolean, first: Video? = null) {
     picking = on; if (!on) only = null; picks.clear(); first?.let { picks += it.uri.toString() }; fade(nav, !on, 24); fade(tools, on, 24); marked()
   }
-  private fun marked() { heads(); val n = videos.filter { it.uri.toString() in picks }.sumOf { it.size }; eraser.text = if (picks.isEmpty()) "Usuń" else "Usuń ${Library.size(n)}"; show() }
+  private fun marked() { heads(); val n = pool.filter { it.uri.toString() in picks }.sumOf { it.size }; eraser.text = if (picks.isEmpty()) "Usuń" else "Usuń ${Library.size(n)}"; show() }
   private fun mark(v: Video) { val k = v.uri.toString(); if (!picks.add(k)) picks.remove(k); marked() }
-  private fun chosen() = videos.filter { it.uri.toString() in picks }.ifEmpty { notice("Najpierw zaznacz filmy"); null }
-  /** Usuwa pliki z telefonu na stałe. O potwierdzenie prosi system, a na Androidzie 10 aplikacja. */
+  private fun chosen() = pool.filter { it.uri.toString() in picks }.ifEmpty { notice("Najpierw zaznacz filmy"); null }
+  /** Przenosi pliki do systemowego kosza, a z kosza, folderu prywatnego i na Androidzie 10 usuwa je na stałe. */
   fun delete(list: List<Video>) {
     doomed = list.filter { it.size >= 0 }.take(2000); if (doomed.isEmpty()) return
-    if (doomed.size == 1 && Build.VERSION.SDK_INT >= 30) return ask() // jeden plik potwierdza sam system
+    moving = emptyMap(); wipe = Build.VERSION.SDK_INT < 30 || room > 0 || doomed[0].hidden; val own = doomed[0].hidden
+    if (doomed.size == 1 && !own && Build.VERSION.SDK_INT >= 30) return ask() // jeden plik potwierdza sam system
     val gifs = doomed.count { it.kind == GIF }
     sheet("Usunąć ${doomed.size} ${Library.files(doomed.size)}?") {
-      note("Zwolnisz ${Library.size(doomed.sumOf { it.size })}. Filmy: ${doomed.size - gifs}, GIF-y: $gifs. Tych plików nie da się przywrócić."); note(doomed.take(5).joinToString("\n") { "•  ${it.title}" } + if (doomed.size > 5) "\ni jeszcze ${doomed.size - 5}" else "", TEXT)
-      button("Usuń na stałe") { if (Build.VERSION.SDK_INT >= 30) ask() else erase() } }
+      note((if (wipe) "Zwolnisz" else "Razem") + " ${Library.size(doomed.sumOf { it.size })}. Filmy: ${doomed.size - gifs}, GIF-y: $gifs. " + if (wipe) "Tych plików nie da się przywrócić." else "Z kosza przywrócisz je przez 30 dni, a miejsce zwolni się po jego opróżnieniu."); note(doomed.take(5).joinToString("\n") { "•  ${it.title}" } + if (doomed.size > 5) "\ni jeszcze ${doomed.size - 5}" else "", TEXT)
+      if (own) button("Usuń na stałe") { doomed.forEach { File(it.uri.path!!).delete() }; gone(doomed) }
+      else if (wipe) button("Usuń na stałe") { if (Build.VERSION.SDK_INT >= 30) ask() else erase() }
+      else { button("Przenieś do kosza") { ask() }; row(R.drawable.i_trash, "Usuń od razu na stałe", tint = DANGER) { it.close(); wipe = true; ask() } } }
   }
-  private fun ask() { runCatching { startIntentSenderForResult(MediaStore.createDeleteRequest(contentResolver, doomed.map { it.uri }).intentSender, 5, null, 0, 0, 0) }.onFailure { notice("Nie można usunąć tych plików") } }
+  private fun ask() { runCatching { val uris = doomed.map { it.uri }; startIntentSenderForResult((if (wipe) MediaStore.createDeleteRequest(contentResolver, uris) else MediaStore.createTrashRequest(contentResolver, uris, true)).intentSender, 5, null, 0, 0, 0) }.onFailure { notice("Nie można usunąć tych plików"); undoMove() } }
   private fun erase() { val list = doomed; thread {
     for (v in list) try { contentResolver.delete(v.uri, null, null) } catch (e: Exception) {
       val ask = (e as? android.app.RecoverableSecurityException)?.userAction?.actionIntent?.intentSender
-      return@thread runOnUiThread { if (ask == null || runCatching { startIntentSenderForResult(ask, 5, null, 0, 0, 0) }.isFailure) notice("Nie można usunąć tych plików") }
+      return@thread runOnUiThread { if (ask == null || runCatching { startIntentSenderForResult(ask, 5, null, 0, 0, 0) }.isFailure) { notice("Nie można usunąć tych plików"); undoMove() } }
     }
     runOnUiThread { if (!isDestroyed) gone(list) }
   } }
   private fun gone(list: List<Video>) {
     val keys = list.mapTo(HashSet()) { it.uri.toString() }; if (player.current?.uri.toString() in keys) player.close(); if (gif.shown) gif.close()
-    prefs.edit().apply { keys.forEach { remove("p:$it"); remove("f:$it"); remove("w:$it") }; names().forEach { putStringSet("a:$it", items(it) - keys) } }.apply()
+    if (wipe) { keys.forEach { Subs.drop(this, it) }; prefs.edit().apply { keys.forEach { remove("p:$it"); remove("f:$it"); remove("w:$it") }; names().forEach { putStringSet("a:$it", items(it) - keys) } }.apply() }
+    val n = "${list.size} ${Library.files(list.size)}"; val moved = moving.isNotEmpty(); moving = emptyMap(); inside = inside.filter { it.uri.toString() !in keys }
     videos = videos.filter { it.uri.toString() !in keys }; if (picking) pick(false) else show()
-    notice("Usunięto ${list.size} · zwolniono ${Library.size(list.sumOf { it.size })}")
+    notice(if (moved) "Folder prywatny: dodano $n" else if (wipe) "Usunięto ${list.size} · zwolniono ${Library.size(list.sumOf { it.size })}" else "W koszu: $n. Znajdziesz go w Ustawieniach")
   }
+
+  // ---- kosz i folder prywatny ----
+  private fun enter(r: Int) {
+    go(0); room = r; if (r == SAFE) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    heads(); show(); fill()
+  }
+  /** Zamyka kosz albo folder prywatny razem z prywatnym filmem. */
+  private fun empty() {
+    if (room == SAFE) { if (player.current?.hidden == true) player.close(); if (gif.shown) gif.close(); window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    room = 0; inside = emptyList()
+  }
+  private fun fill() { val r = room; if (r == 0) return
+    thread { if (r == SAFE) Safe.clean(this); val list = if (r == SAFE) Safe.list(this) else trash()
+      runOnUiThread { if (!isDestroyed && room == r) { inside = list; if (picking) { picks.retainAll(list.mapTo(HashSet()) { it.uri.toString() }); marked() } else show() } } } }
+  @androidx.annotation.RequiresApi(30)
+  private fun trash(): List<Video> {
+    val out = ArrayList<Pair<Long, Video>>()
+    for (gifs in listOf(false, true)) runCatching {
+      val base = if (gifs) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+      val ask = Bundle().apply { putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY); if (gifs) putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, "mime_type='image/gif'") }
+      contentResolver.query(base, arrayOf("_id", "_display_name", "_size", "date_expires") + if (gifs) emptyArray() else arrayOf("duration"), ask, null)?.use { while (it.moveToNext()) {
+        val name = (it.getString(1) ?: "film").replace(Regex("^\\.trashed-\\d+-"), "")
+        out += it.getLong(3) to Video(ContentUris.withAppendedId(base, it.getLong(0)), name, it.getLong(2), if (gifs) 0 else it.getLong(4), if (gifs) GIF else MP4) } }
+    }
+    return out.sortedByDescending { it.first }.map { it.second }
+  }
+  private fun restore(list: List<Video>) {
+    if (room == BIN && Build.VERSION.SDK_INT >= 30) { doomed = list.take(2000)
+      runCatching { startIntentSenderForResult(MediaStore.createTrashRequest(contentResolver, doomed.map { it.uri }, false).intentSender, 7, null, 0, 0, 0) }.onFailure { notice("Nie można przywrócić tych plików") }; return }
+    if (picking) pick(false); notice("Przywracam do galerii", true); val c = applicationContext
+    thread { var n = 0; val e = runCatching { list.forEach { Safe.restore(c, it); n++ } }.exceptionOrNull()
+      runOnUiThread { if (!isDestroyed) { notice(if (e == null) "Przywrócono $n ${Library.files(n)} do galerii" else "Nie przywrócono wszystkich: ${e.message}"); fill(); reload() } } }
+  }
+  private fun lockable() = getSystemService(KeyguardManager::class.java).isDeviceSecure.also { if (!it) notice("Najpierw ustaw w telefonie blokadę ekranu: PIN, wzór albo odcisk palca") }
+  @Suppress("DEPRECATION")
+  private fun unlock() {
+    if (!lockable()) return
+    BiometricPrompt.Builder(this).setTitle("Folder prywatny").setSubtitle("Potwierdź, że to Ty").apply { if (Build.VERSION.SDK_INT >= 30) setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK or Authenticators.DEVICE_CREDENTIAL) else setDeviceCredentialAllowed(true) }.build()
+      .authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+        override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) { if (shownNow) enter(SAFE) else later = { enter(SAFE) } }
+      })
+  }
+  private fun hide(list: List<Video>) {
+    if (!lockable()) return
+    val all = list.sumOf { it.size }
+    sheet("Przenieść do prywatnego?") {
+      note("${list.size} ${Library.files(list.size)}, ${Library.size(all)}. Galeria i inne aplikacje nie widzą tego folderu, a otworzysz go tylko odciskiem palca albo blokadą telefonu."); note("Odinstalowanie aplikacji albo wyczyszczenie jej danych usunie je na zawsze.", DANGER)
+      button("Przenieś") { if (filesDir.usableSpace < all + 200_000_000) notice("Za mało wolnego miejsca. Potrzeba ${Library.size(all + 200_000_000)}") else move(list, all) }
+    }
+  }
+  /** Najpierw pełna kopia, potem zgoda na usunięcie oryginałów. Bez zgody znika kopia, nigdy oryginał. */
+  private fun move(list: List<Video>, all: Long) {
+    if (picking) pick(false); notice("Przenoszę 0%", true)
+    thread {
+      val done = LinkedHashMap<Video, File>(); var sent = 0L; var last = 0L
+      val e = runCatching { list.forEach { v -> done[v] = Safe.add(this, v) { n -> sent += n; val p = if (all > 0) (sent * 100 / all).coerceAtMost(100) else 0; if (p != last) { last = p; notice("Przenoszę $p%", true) } } } }.exceptionOrNull()
+      runOnUiThread {
+        if (e != null || isDestroyed) { done.values.forEach { it.delete() }; if (e != null) notice("Nie przeniesiono: ${e.message}"); return@runOnUiThread }
+        val go = { quiet(); moving = done; doomed = list; wipe = true; if (Build.VERSION.SDK_INT >= 30) ask() else erase() }
+        if (shownNow) go() else later = go
+      }
+    }
+  }
+  private fun undoMove() { val m = moving; moving = emptyMap(); if (m.isEmpty()) return
+    thread { m.forEach { (v, copy) -> if (runCatching { contentResolver.openFileDescriptor(v.uri, "r")!!.close() }.isSuccess) copy.delete() } }; notice("Nie przeniesiono. Pliki zostały w galerii") }
+
+  // ---- napisy z pliku ----
+  private var subsFor: Video? = null
+  fun pickSubs(v: Video) { subsFor = v; runCatching { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 8) }.onFailure { notice("Nie można otworzyć plików") } }
+  private fun addSubs(u: Uri) { val v = subsFor ?: return
+    thread {
+      val text = runCatching { contentResolver.openInputStream(u)!!.use { i -> Subs.text(Subs.read(i)) } }.getOrNull()?.takeIf { Subs.parse(it).isNotEmpty() }
+      if (text == null) return@thread notice("To nie jest plik z napisami SRT, VTT ani ASS")
+      val lang = Subs.guess(text) ?: Subs.LANGS[(opt("sub") - 1).coerceAtLeast(0)]; Subs.save(this, v.uri.toString(), lang, text); prefs.edit().putInt("sub", Subs.LANGS.indexOf(lang) + 1).apply()
+      runOnUiThread { if (!isDestroyed) { if (player.current?.uri == v.uri) player.subtitles(false); notice("Dodano napisy: ${Subs.name(lang)}") } }
+    } }
   @Deprecated("Deprecated in Java")
   public override fun onActivityResult(code: Int, result: Int, data: Intent?) { 
-    if (result != RESULT_OK) return
+    if (result != RESULT_OK) { if (code == 5) undoMove(); return }
+    if (code == 7) { val keys = doomed.toSet(); inside = inside.filter { it !in keys }; if (picking) pick(false) else show(); notice("Przywrócono ${keys.size} ${Library.files(keys.size)}"); reload() }
+    if (code == 8) data?.data?.let { addSubs(it) }
     if (code == 5) { if (Build.VERSION.SDK_INT >= 30) gone(doomed) else erase() }
     if (code == 6) renaming?.let { (v, name) -> rename(v, name, false) }
   }
@@ -363,14 +459,15 @@ class Main : Activity() {
   private var checked = 0L; private var waiting = false
 
   private fun show(done: () -> Unit = {}) {
-    val list = if (tab == 1 && album == null && !searching) names().map { n -> val own = items(n); val found = videos.filter { it.uri.toString() in own }; Item.Album(n, found.size, found.firstOrNull()?.uri) } + Item.Add
+    val list = if (room == 0 && tab == 1 && album == null && !searching) names().map { n -> val own = items(n); val found = videos.filter { it.uri.toString() in own }; Item.Album(n, found.size, found.firstOrNull()?.uri) } + Item.Add
     else {
       val found = visible(); val out = ArrayList<Item>()
-      if (tab == 0 && !searching && !picking) update?.let { out += Item.News(it, percent) }
+      if (tab == 0 && room == 0 && !searching && !picking) update?.let { out += Item.News(it, percent) }
       val plain = out.size
-      if (tab == 0 && kind == 0 && !searching && !picking) videos.find { it.uri.toString() == prefs.getString("last", null) }?.let { v -> val p = position(v); if (p > 5000 && p < v.duration && player.current == null) out += Item.Resume(v, p) }
+      if (tab == 0 && room == 0 && kind == 0 && !searching && !picking) videos.find { it.uri.toString() == prefs.getString("last", null) }?.let { v -> val p = position(v); if (p > 5000 && p < v.duration && player.current == null) out += Item.Resume(v, p) }
       found.mapTo(out) { clip(it) }
       if (out.size == plain) when {
+        room > 0 && !searching -> out += Item.Empty(if (room == BIN) R.drawable.i_trash else R.drawable.i_lock, if (room == BIN) "Kosz jest pusty" else "Przytrzymaj film na liście i wybierz „Przenieś do prywatnego”", null)
         !allowed && !loaded -> out += Item.Empty(R.drawable.i_film, "Zezwól na dostęp do filmów, żeby pokazać je tutaj", "Zezwól")
         !loaded -> {}
         searching -> out += Item.Empty(R.drawable.i_search, "Nie ma filmu o takiej nazwie", null)
@@ -394,7 +491,7 @@ class Main : Activity() {
 
   private fun tap(x: Item) { when (x) {
     is Item.Resume -> player.open(x.video, videos.filter { it.kind != GIF })
-    is Item.Clip -> if (picking) mark(x.video) else {
+    is Item.Clip -> if (picking) mark(x.video) else if (room == BIN) roomMenu(x.video) else {
       getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0); val (gifs, films) = visible().partition { it.kind == GIF }
       if (x.video.kind == GIF) { player.exo.pause(); gif.open(x.video, gifs) } else player.open(x.video, films, album != null || tab == 2)
     }
@@ -409,10 +506,15 @@ class Main : Activity() {
   } }
   private fun hold(x: Item) { when (x) {
     is Item.Album -> playlistMenu(x.name)
-    is Item.Clip -> if (picking) mark(x.video) else filmMenu(x.video)
+    is Item.Clip -> if (picking) mark(x.video) else if (room > 0) roomMenu(x.video) else filmMenu(x.video)
     is Item.Resume -> filmMenu(x.video)
     else -> {}
   } }
+  private fun roomMenu(v: Video) = sheet(v.title) {
+    row(R.drawable.i_undo, if (room == BIN) "Przywróć" else "Przywróć do galerii") { it.close(); restore(listOf(v)) }
+    row(R.drawable.i_select, "Zaznacz kilka") { it.close(); pick(true, v) }
+    row(R.drawable.i_trash, "Usuń na stałe", tint = DANGER) { it.close(); delete(listOf(v)) }
+  }
   private fun filmMenu(v: Video) = sheet(v.title) {
     val fav = v.uri.toString() in items(FAV)
     row(if (fav) R.drawable.i_heart_on else R.drawable.i_heart, if (fav) "Usuń z ulubionych" else "Dodaj do ulubionych") { it.close(); toggle(FAV, v) }
@@ -422,6 +524,7 @@ class Main : Activity() {
     row(R.drawable.i_share, if (v.kind == GIF) "Wyślij GIF" else "Wyślij film") { it.close(); share(v) }
     if (v.kind != GIF) row(R.drawable.i_link, "Utwórz link") { it.close(); confirmLink(v) }
     row(R.drawable.i_edit, "Zmień nazwę") { it.close(); rename(v) }
+    row(R.drawable.i_lock, "Przenieś do prywatnego") { it.close(); hide(listOf(v)) }
     row(R.drawable.i_select, "Zaznacz kilka") { it.close(); pick(true, v) }
     row(R.drawable.i_trash, "Usuń z telefonu", tint = DANGER) { it.close(); delete(listOf(v)) }
   }
@@ -447,7 +550,7 @@ class Main : Activity() {
     }
   }
   fun toggle(name: String, v: Video) {
-    if (v.size < 0) return notice("To działa tylko dla filmów z telefonu").let {}
+    if (v.size < 0 || v.hidden) return notice("To działa tylko dla filmów z galerii").let {}
     val set = items(name).toMutableSet(); val key = v.uri.toString(); val added = set.add(key); if (!added) set.remove(key)
     prefs.edit().putStringSet("a:$name", set).apply(); if (name == FAV) player.bounce()
     notice(if (added) "Dodano do: $name" else "Usunięto z: $name"); refresh()
@@ -471,12 +574,15 @@ class Main : Activity() {
     row(R.drawable.i_drop, "Motyw", LOOKS[look]) { it.close(); looks() }
     row(R.drawable.i_play, "Odtwarzacz", "Zmień") { it.close(); settings(true) }
     row(R.drawable.i_download, "Pobieranie", if (Loader.jobs.isEmpty()) "Historia" else "${Loader.jobs.size}") { it.close(); loads() }
+    row(R.drawable.i_lock, "Folder prywatny") { it.close(); unlock() }
+    if (Build.VERSION.SDK_INT >= 30) row(R.drawable.i_trash, "Kosz") { it.close(); enter(BIN) }
     row(R.drawable.i_copy, "Znajdź duplikaty") { it.close(); doubles() }
     row(R.drawable.i_chart, "Statystyki", Stats.text(Stats.days(prefs, 7))) { it.close(); stats() }
     row(R.drawable.i_shield, "Wyczyść dane przeglądarki") { it.close(); sheet("Wyczyścić dane przeglądarki?") { note("Znikną ciasteczka, zapisane logowania i pamięć stron. Filmy i playlisty zostaną."); button("Wyczyść") { web.forget(); notice("Dane przeglądarki usunięte") } } }
     row(R.drawable.i_reload, "Aktualizacje", BuildConfig.VERSION_NAME) { it.close(); notice("Sprawdzam aktualizacje"); checkUpdate(true) }
     return@sheet
     }
+    cycle(R.drawable.i_text, "Napisy", "sub", 0, Subs.NAMES) { player.subtitles(false) }
     cycle(R.drawable.i_skip, "Przewijanie", "skip", 1, Player.SKIPS.map { "$it s" })
     cycle(R.drawable.i_hold, "Przytrzymanie", "hold", 1, Player.HOLDS.map { Player.speedName(it) })
     cycle(R.drawable.i_speed, "Domyślna prędkość", "speed", 2, Player.SPEEDS.map { Player.speedName(it) }) { player.speed = Player.SPEEDS[opt("speed", 2)] }
@@ -500,7 +606,7 @@ class Main : Activity() {
   // ---- linki ----
   private fun incoming(i: Intent) {
     if (i.action == Intent.ACTION_SEND) i.getStringExtra(Intent.EXTRA_TEXT)?.let { linkSheet(it) }
-    if (i.action == Intent.ACTION_VIEW) i.data?.let { root.post { player.open(Video(it, it.lastPathSegment ?: "film", -1), emptyList()) } }
+    if (i.action == Intent.ACTION_VIEW) i.data?.takeIf { it.scheme != "file" }?.let { root.post { player.open(Video(it, it.lastPathSegment ?: "film", -1), emptyList()) } }
   }
   private fun address(t: String?) = t?.let { Regex("https?://\\S+").find(it)?.value }
   private fun linkSheet(prefill: String? = null) {
@@ -559,11 +665,12 @@ class Main : Activity() {
 
   // ---- system ----
   override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); incoming(intent) }
-  override fun onResume() { super.onResume(); reload(); checkUpdate(); if (waiting) { waiting = false; if (packageManager.canRequestPackageInstalls()) install() } }
+  override fun onResume() { super.onResume(); shownNow = true; later?.let { later = null; root.post(it) }; reload(); if (room == BIN) fill(); checkUpdate(); if (waiting) { waiting = false; if (packageManager.canRequestPackageInstalls()) install() } }
   override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) { if (code == 1) { prefs.edit().putBoolean("asked", true).apply(); show(); reload() }; if (code == 3) { prefs.edit().putBoolean("asked2", true).apply(); show(); reload() } }
-  override fun onUserLeaveHint() { if (opt("pip", 1) == 1 && player.exo.isPlaying) player.pip() }
+  override fun onUserLeaveHint() { if (opt("pip", 1) == 1 && player.current?.hidden != true && player.exo.isPlaying) player.pip() }
   override fun onPictureInPictureModeChanged(on: Boolean, c: Configuration) { super.onPictureInPictureModeChanged(on, c); pill.visibility = View.GONE; player.pipChanged(on) }
-  override fun onStop() { super.onStop(); player.savePosition(); if (opt("back", 1) == 1 && player.exo.isPlaying && !isInPictureInPictureMode && !isChangingConfigurations) player.background(true) else player.exo.pause() }
+  override fun onStop() { super.onStop(); player.savePosition(); if (room == SAFE) go(0); if (opt("back", 1) == 1 && player.exo.isPlaying && !isInPictureInPictureMode && !isChangingConfigurations) player.background(true) else player.exo.pause() }
+  override fun onPause() { super.onPause(); shownNow = false }
   override fun onStart() { super.onStart(); player.background(false) }
   override fun onDestroy() { super.onDestroy(); if (isFinishing) Loader.listener = null; ui.removeCallbacksAndMessages(null); library.thumbs.stop(); web.close(); player.release() }
   @Deprecated("Deprecated in Java")
@@ -574,6 +681,7 @@ class Main : Activity() {
       gif.shown -> gif.close()
       picking -> pick(false)
       searching -> find(false)
+      room > 0 -> go(0)
       album != null -> go(1)
       tab != 0 -> go(0)
       else -> @Suppress("DEPRECATION") super.onBackPressed()

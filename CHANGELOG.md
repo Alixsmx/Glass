@@ -1,5 +1,11 @@
 # Zmiany
 
+## 4.1
+- Napisy po polsku, angielsku, rosyjsku, niemiecku i hiszpańsku: z filmu, z YouTube, ze stron i z własnego pliku SRT, VTT lub ASS
+- Kosz: usunięte filmy i GIF-y przywrócisz przez 30 dni (Android 11 i nowszy)
+- Folder prywatny otwierany odciskiem palca albo blokadą telefonu
+- Rozmiar GIF-a na miniaturze i jego wymiary pod nazwą
+
 ## 4.0
 - Dźwięk w tle i sterowanie z powiadomienia oraz ekranu blokady
 - Podgląd klatki przy przesuwaniu paska filmu

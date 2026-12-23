@@ -11,13 +11,16 @@ import android.view.*
 import android.view.animation.OvershootInterpolator
 import android.widget.*
 import androidx.media3.common.*
+import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -127,18 +130,23 @@ class Player(private val app: Main) {
         if (state == ExoPlayer.STATE_ENDED) { savePosition(); if (exo.repeatMode == ExoPlayer.REPEAT_MODE_OFF && (chain || app.opt("next") == 1)) { step(1); if (full) flash(R.drawable.i_next, title.text.toString()) } else if (full) controls(true) }
       }
       override fun onIsPlayingChanged(on: Boolean) { play.set(on); miniPlay.set(on); view.keepScreenOn = on; wake(); if (on) runCatching { app.startService(android.content.Intent(app, Play::class.java)) } }
+      override fun onTracksChanged(t: Tracks) { if (!subbed && !t.isEmpty && current != null) { subbed = true; subtitles(false) } }
       override fun onVideoSizeChanged(size: VideoSize) { if (mini) settle(true) }
       override fun onPlayerError(error: PlaybackException) {
         app.notice(if (error.errorCode in 2000..2999) (if ((current?.size ?: 0) < 0) "Brak połączenia z tym filmem" else "Nie można otworzyć tego pliku") else "Tego formatu nie da się odtworzyć")
       }
     })
-    Play.attach(app, exo, ::step); tick()
+    video.subtitleView?.apply {
+      setApplyEmbeddedStyles(false); setStyle(CaptionStyleCompat(WHITE, 0, 0, CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, app.label("", 1f, WHITE, 1).typeface))
+      (parent as View).addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> post { fitSubs() } }
+    }
+    Play.attach(app, exo, ::step); tick(); spin()
   }
 
   // ---- otwieranie ----
   fun open(v: Video, list: List<Video> = queue, play: Boolean = false) {
     savePosition(); film = null; current = v; queue = list; chain = play
-    exo.setMediaItem(MediaItem.Builder().setUri(v.uri).setMediaMetadata(MediaMetadata.Builder().setTitle(v.title).setArtworkUri(v.uri).build()).build()); start(v)
+    exo.setMediaItem(MediaItem.Builder().setUri(v.uri).setMediaMetadata(MediaMetadata.Builder().setTitle(if (v.hidden) "Film prywatny" else v.title).setArtworkUri(v.uri.takeIf { !v.hidden }).build()).build()); start(v)
   }
   fun open(f: Film, c: Choice? = f.best, at: Long = -1) {
     if (c == null) return
@@ -153,9 +161,9 @@ class Player(private val app: Main) {
   }
   private var picked: Choice? = null
   private fun start(v: Video, at: Long = -1) {
-    ambient.clear(); exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverrides().build()
+    ambient.clear(); subs = null; subbed = false; draw(emptyList()); exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverrides().build()
     if (at >= 0) exo.seekTo(at) else if (app.opt("resume", 1) == 1) exo.seekTo(app.prefs.getLong("p:${v.uri}", 0))
-    if (v.size >= 0) app.prefs.edit().putString("last", v.uri.toString()).apply()
+    if (v.size >= 0 && !v.hidden) app.prefs.edit().putString("last", v.uri.toString()).apply()
     exo.repeatMode = if (app.opt("loop") == 1) ExoPlayer.REPEAT_MODE_ONE else ExoPlayer.REPEAT_MODE_OFF
     peek.open(v.uri.takeIf { v.size >= 0 }); restore(v); exo.setPlaybackSpeed(speed); exo.prepare(); exo.play()
     title.text = v.title; rate.text = speedName(speed); locked = false
@@ -224,10 +232,44 @@ class Player(private val app: Main) {
     view.postDelayed(::tick, 250)
   }
 
+  // ---- napisy ----
+  private var subs: List<CuesWithTiming>? = null; private var drawn = emptyList<Cue>(); private var subbed = false
+  private fun draw(list: List<Cue>) { if (list != drawn) { drawn = list; video.subtitleView?.setCues(list) } }
+  private fun spin() { if (released) return; subs?.let { draw(Subs.at(it, exo.currentPosition * 1000)) }; view.postDelayed(::spin, 100) }
+  /** Rozmiar zależy od obrazu, a nie ekranu. Napisy omijają pasek sterowania i nie wychodzą poza ekran w trybie „Wypełnij”. */
+  private fun fitSubs() {
+    val s = video.subtitleView ?: return; val p = s.parent as View; val x = ((p.width - video.width) / 2).coerceAtLeast(0); val y = ((p.height - video.height) / 2).coerceAtLeast(0)
+    val w = p.width - 2 * x; val h = p.height - 2 * y; if (w <= 0 || h <= 0) return
+    s.setPadding(x, y, x, y); s.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, minOf(w * 0.05f, h * 0.068f))
+    val panel = bottom.getChildAt(0); val over = if (shown && full && !app.isInPictureInPictureMode && panel.height > 0) p.top + p.height - y - (bottom.top + panel.top) else 0
+    s.animate().translationY(-over.coerceIn(0, h / 2).toFloat()).setInterpolator(EASE).setDuration(200).start()
+  }
+  private fun lang(g: Tracks.Group) = g.getTrackFormat(0).language?.substringBefore('-') ?: ""
+  private fun textTrack(g: Tracks.Group?) { exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, g == null).apply { if (g != null) addOverride(TrackSelectionOverride(g.mediaTrackGroup, 0)) }.build() }
+  /** Włącza wybrany język: najpierw plik dodany do filmu, potem ścieżka w filmie, na końcu sieć. */
+  fun subtitles(tell: Boolean) {
+    val v = current ?: return; val f = film; val n = app.opt("sub"); subs = null; draw(emptyList()); textTrack(null); if (n == 0) return
+    val lang = Subs.LANGS[n - 1]; val key = v.uri.toString(); val inside = tracks(C.TRACK_TYPE_TEXT).firstOrNull { lang(it) == lang }
+    if (inside != null && !Subs.has(app, key, lang)) { textTrack(inside); return }
+    if (tell && f != null && f.subs.isNotEmpty()) app.notice("Szukam napisów", true)
+    thread {
+      val text = Subs.saved(app, key, lang) ?: f?.let { Subs.fetch(it, lang) }; val list = text?.let { Subs.parse(it) }?.takeIf { it.isNotEmpty() }
+      app.runOnUiThread { if (!released && current?.uri == v.uri && app.opt("sub") == n) { subs = list
+        if (tell) { if (list == null) app.notice("Nie ma tu napisów w tym języku. Możesz dodać je z pliku") else app.notice("Napisy włączone") } } }
+    }
+  }
+  private fun subSheet(v: Video) = app.sheet("Napisy") {
+    chips(Subs.NAMES, app.opt("sub"), 3) { app.prefs.edit().putInt("sub", it).apply(); subtitles(true) }
+    val list = tracks(C.TRACK_TYPE_TEXT); val has = (Subs.LANGS.filter { l -> list.any { lang(it) == l } || film?.subs?.containsKey(l) == true || Subs.has(app, v.uri.toString(), l) }).map { Subs.name(it) }
+    note(if (has.isEmpty()) "W tym filmie nie ma zapisanych napisów. Dodaj plik, a język rozpozna się sam." else "Dostępne teraz: ${has.joinToString()}.")
+    row(R.drawable.i_plus, "Dodaj z pliku", "SRT, VTT, ASS") { it.close(); app.pickSubs(v) }
+    if (list.any { lang(it) !in Subs.LANGS }) row(R.drawable.i_text, "Inne z tego filmu") { it.close(); subs = null; draw(emptyList()); choose("Napisy", C.TRACK_TYPE_TEXT, list) }
+  }
+
   // ---- wygląd ----
   private fun wake() { view.removeCallbacks(hide); view.postDelayed(hide, 3200) }
   fun controls(on: Boolean) {
-    shown = on && !locked; fade(chrome, shown && !mini && !app.isInPictureInPictureMode); app.bars(); if (shown) wake()
+    shown = on && !locked; fade(chrome, shown && !mini && !app.isInPictureInPictureMode); app.bars(); fitSubs(); if (shown) wake()
   }
   /** Czy schować paski systemowe. */
   val immersive get() = full && (!shown || app.resources.configuration.orientation == 2)
@@ -386,18 +428,19 @@ class Player(private val app: Main) {
   private fun more() {
     val v = current ?: return
     app.sheet(v.title) {
-      if (v.size >= 0) row(R.drawable.i_playlist, "Dodaj do playlisty") { it.close(); app.addToPlaylist(v) }
-      row(R.drawable.i_share, if (v.size < 0) "Wyślij link" else "Wyślij film") { it.close(); app.share(v) }
-      if (v.size >= 0) row(R.drawable.i_link, "Utwórz link") { it.close(); app.confirmLink(v) }
-      if (v.size >= 0 && exo.duration > 1000) row(R.drawable.i_cut, "Wytnij fragment lub GIF") { it.close(); cut(v) }
-      if (v.size >= 0) row(R.drawable.i_trash, "Usuń z telefonu", tint = DANGER) { it.close(); app.delete(listOf(v)) }
+      row(R.drawable.i_text, "Napisy", Subs.NAMES[app.opt("sub")]) { it.close(); subSheet(v) }
+      val own = v.size >= 0 && !v.hidden
+      if (own) row(R.drawable.i_playlist, "Dodaj do playlisty") { it.close(); app.addToPlaylist(v) }
+      if (!v.hidden) row(R.drawable.i_share, if (v.size < 0) "Wyślij link" else "Wyślij film") { it.close(); app.share(v) }
+      if (own) row(R.drawable.i_link, "Utwórz link") { it.close(); app.confirmLink(v) }
+      if (own && exo.duration > 1000) row(R.drawable.i_cut, "Wytnij fragment lub GIF") { it.close(); cut(v) }
+      if (v.size >= 0) row(R.drawable.i_trash, if (v.hidden) "Usuń na stałe" else "Usuń z telefonu", tint = DANGER) { it.close(); app.delete(listOf(v)) }
       film?.let { f -> if (!f.live) row(R.drawable.i_download, "Pobierz film") { it.close(); app.save(f) } }
       val sizes = heights(); val f = film
       if (sizes.size > 1) row(R.drawable.i_tune, "Jakość", if (forced(C.TRACK_TYPE_VIDEO) || exo.videoSize.height == 0) "Zmień" else "Auto (${exo.videoSize.height}p)") { it.close(); quality(sizes) }
       else if (f != null && f.stream == null && f.options.count { it.ext != "m4a" } > 1) row(R.drawable.i_tune, "Jakość", picked?.label) { it.close(); val o = f.options.filter { x -> x.ext != "m4a" }
         app.sheet("Jakość") { chips(o.map { x -> x.label }, o.indexOf(picked)) { i -> open(f, o[i], exo.currentPosition) } } }
       tracks(C.TRACK_TYPE_AUDIO).takeIf { it.size > 1 }?.let { l -> row(R.drawable.i_volume, "Ścieżka dźwiękowa", "Zmień") { it.close(); choose("Ścieżka dźwiękowa", C.TRACK_TYPE_AUDIO, l) } }
-      tracks(C.TRACK_TYPE_TEXT).takeIf { it.isNotEmpty() }?.let { l -> row(R.drawable.i_playlist, "Napisy", "Zmień") { it.close(); choose("Napisy", C.TRACK_TYPE_TEXT, l) } }
       row(R.drawable.i_repeat, "Powtarzanie", toggle = exo.repeatMode == ExoPlayer.REPEAT_MODE_ONE) {
         val on = exo.repeatMode != ExoPlayer.REPEAT_MODE_ONE; exo.repeatMode = if (on) ExoPlayer.REPEAT_MODE_ONE else ExoPlayer.REPEAT_MODE_OFF; on
       }

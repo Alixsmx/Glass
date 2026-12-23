@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 private const val AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+private val TEXTS = Regex("\\.(vtt|srt)([?/]|$)", RegexOption.IGNORE_CASE); private val JUNK = Regex("thumb|sprite|storyboard|preview|seg|frag|chunk", RegexOption.IGNORE_CASE)
 private val MEDIA = Regex("\\.(mp4|m4v|webm|mkv|mov|m3u8)([?/]|$)|m3u8", RegexOption.IGNORE_CASE)
 
 private const val SCAN = """(function(){var a=[];document.querySelectorAll('video,video source').forEach(function(v){a.push(v.currentSrc||v.src||'')});performance.getEntriesByType('resource').forEach(function(e){if(/\.(mp4|webm|mkv)([?\/]|$)|m3u8/i.test(e.name))a.push(e.name)});return a})()"""
@@ -107,6 +108,7 @@ class Web(private val app: Main) {
   fun insets(l: Int, t: Int, r: Int, b: Int) { column.setPadding(l, t, r, b) }
   private fun toast(s: String, stay: Boolean = false) = app.notice(s, stay)
   private fun allowed(h: String) = h !in app.prefs.getStringSet("open", emptySet())!!
+  private val texts = LinkedHashSet<String>()
   private fun media() = synchronized(found) { LinkedHashMap(found) }
   /** Zapamiętuje adres razem z nagłówkami, z którymi prosiła o niego sama strona. */
   private fun add(url: String, from: Map<String, String>? = null) {
@@ -166,7 +168,8 @@ class Web(private val app: Main) {
     if (on && url.startsWith("http") && shield.blocks(url, host, kind)) { blocked++; return nothing(kind) }
     val path = url.substringBefore('?').lowercase()
     val ranged = r.requestHeaders.keys.any { it.equals("Range", true) } && listOf(".ts", ".m4s", ".jpg", ".png", ".js", ".woff2").none { path.endsWith(it) }
-    if (MEDIA.containsMatchIn(url) || ranged) add(url, r.requestHeaders)
+    if (TEXTS.containsMatchIn(url) && !JUNK.containsMatchIn(url)) synchronized(found) { if (texts.size < 12) texts += url }
+    else if (MEDIA.containsMatchIn(url) || ranged) add(url, r.requestHeaders)
     return null
   }
   /** Przekierowanie na inną domenę bez dotknięcia ekranu to prawie zawsze reklama. */
@@ -200,7 +203,7 @@ class Web(private val app: Main) {
         return false
       }
       override fun onPageStarted(v: WebView, url: String, icon: android.graphics.Bitmap?) {
-        enter(url); web0 = url; blocked = 0; synchronized(found) { found.clear() }; address.text = AdBlock.host(url).removePrefix("www."); state(); if (!early) v.evaluateJavascript(script, null)
+        enter(url); web0 = url; blocked = 0; synchronized(found) { found.clear(); texts.clear() }; address.text = AdBlock.host(url).removePrefix("www."); state(); if (!early) v.evaluateJavascript(script, null)
       }
       override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail): Boolean { close(); toast("Strona przestała działać"); return true }
     }
@@ -231,7 +234,7 @@ class Web(private val app: Main) {
   fun browse(page: String) {
     if (web == null) web = create().also { holder.addView(it, -1, -1) }
     if (view.visibility != View.VISIBLE) fade(view, true, 60)
-    synchronized(found) { found.clear() }; host = ""; enter(page); address.text = host.removePrefix("www."); web?.loadUrl(page); view.removeCallbacks(poll); view.post(poll)
+    synchronized(found) { found.clear(); texts.clear() }; host = ""; enter(page); address.text = host.removePrefix("www."); web?.loadUrl(page); view.removeCallbacks(poll); view.post(poll)
   }
   fun back(): Boolean {
     val w = web ?: return false
@@ -246,13 +249,13 @@ class Web(private val app: Main) {
     holder.removeView(w); w.stopLoading(); w.destroy(); app.bars()
   }
   private fun use(download: Boolean) {
-    val w = web ?: return; val links = media()
+    val w = web ?: return; val links = media(); val subs = synchronized(found) { texts.withIndex().associate { "?${it.index}" to it.value } }
     if (links.isEmpty()) return toast("Najpierw włącz film na stronie")
     toast("Sprawdzam film", true); w.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(v){v.pause()})", null)
     val page = w.url ?: ""
     w.evaluateJavascript(TITLE) { t ->
       val name = runCatching { JSONArray("[$t]").getString(0) }.getOrNull()?.trim()?.ifEmpty { null } ?: "Film"
-      thread { val films = Probe.films(links, name, page); app.runOnUiThread { if (!app.isFinishing) { if (films.isEmpty()) toast("Nie znalazłem filmu. Włącz go na chwilę i spróbuj ponownie") else offer(films, download) } } }
+      thread { val films = Probe.films(links, name, page).map { it.copy(subs = subs) }; app.runOnUiThread { if (!app.isFinishing) { if (films.isEmpty()) toast("Nie znalazłem filmu. Włącz go na chwilę i spróbuj ponownie") else offer(films, download) } } }
     }
   }
 
@@ -277,7 +280,12 @@ class Web(private val app: Main) {
     val hls = info.hlsUrl?.takeIf { it.isNotEmpty() }?.let { Choice(it, hls = true, headers = agent) }
     val options = list.distinctBy { it.height }.sortedByDescending { it.height } + listOfNotNull(sound?.let { Choice(it.content, headers = agent, ext = "m4a") })
     check(options.isNotEmpty() || hls != null); val live = options.isEmpty()
-    return Film(info.name, page, info.duration * 1000, options.ifEmpty { listOf(hls!!) }, if (live) hls else null, live)
+    return Film(info.name, page, info.duration * 1000, options.ifEmpty { listOf(hls!!) }, if (live) hls else null, live, runCatching { captions(info) }.getOrDefault(emptyMap()))
+  }
+  /** Najpierw napisy autora, potem automatyczne, a na końcu tłumaczenie robione przez YouTube. */
+  private fun captions(info: StreamInfo): Map<String, String> {
+    val all = info.subtitles.filter { it.isUrl }.sortedBy { it.isAutoGenerated }; val base = all.firstOrNull { !it.isAutoGenerated && it.languageTag.startsWith("en") } ?: all.firstOrNull() ?: return emptyMap()
+    return Subs.LANGS.associateWith { l -> all.firstOrNull { it.languageTag.substringBefore('-') == l }?.content ?: (base.content + "&tlang=$l") }
   }
 
   /** Jeden film: od razu odtwarza albo pokazuje jakość. Kilka różnych: najpierw wybór filmu. */

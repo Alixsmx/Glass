@@ -8,7 +8,8 @@ data class Choice(val url: String, val height: Int = 0, val audio: String? = nul
   val label get() = if (ext == "m4a") "Sam dźwięk" else if (height > 0) "${height}p" else "Oryginalna jakość"
 }
 /** Film ze strony: wszystkie znalezione linki do tego samego filmu są tu połączone. Czas w ms. */
-data class Film(val name: String, val page: String, val duration: Long, val options: List<Choice>, val stream: Choice? = null, val live: Boolean = false) {
+data class Film(val name: String, val page: String, val duration: Long, val options: List<Choice>, val stream: Choice? = null, val live: Boolean = false,
+                val subs: Map<String, String> = emptyMap()) {
   val best get() = stream ?: options.filter { it.ext != "m4a" }.let { l -> l.firstOrNull { it.height in 1..1080 } ?: l.firstOrNull() }
   /** Niska rozdzielczość albo obraz mocno ściśnięty. */
   fun weak(c: Choice): Boolean { val rate = if (c.bitrate > 0) c.bitrate else if (c.size > 0 && duration > 0) c.size * 8000 / duration else 0
