@@ -94,9 +94,12 @@ public class GlassSource extends FrameLayout {
             node.setPosition(0, 0, getWidth(), getHeight());
             Canvas recording = node.beginRecording();
             mRecording = recording;
-            super.dispatchDraw(recording);
-            mRecording = null;
-            node.endRecording();
+            try { // błąd rysowania jednego widoku nie może zostawić otwartego zapisu
+                super.dispatchDraw(recording);
+            } finally {
+                mRecording = null;
+                node.endRecording();
+            }
             canvas.drawRenderNode(node);
         } else {
             super.dispatchDraw(canvas);

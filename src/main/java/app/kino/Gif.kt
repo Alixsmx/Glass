@@ -14,16 +14,16 @@ import kotlin.math.abs
 class Gif(private val app: Main) {
   private val image = ImageView(app).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
   private val stage = GlassSource(app).apply { setBackgroundColor(Color.BLACK); addView(image, -1, -1) }
-  private val title = app.label("", 16f, TEXT, 1); private val top = LinearLayout(app)
+  private val title = app.label("", 16f, WHITE, 1); private val top = LinearLayout(app)
   private var list = listOf<Video>(); private var now: Video? = null
   val view = FrameLayout(app).apply { visibility = View.GONE; isClickable = true; addView(stage, -1, -1); addView(this@Gif.top, box(-1, -2, Gravity.TOP)) }
   val shown get() = now != null
   init {
     top.apply {
-      gravity = Gravity.CENTER_VERTICAL; addView(app.glass(stage, 23f, app.icon(R.drawable.i_back, "Zamknij") { close() }), app.dp(46), app.dp(46))
+      gravity = Gravity.CENTER_VERTICAL; addView(app.filmGlass(stage, 23f, app.filmIcon(R.drawable.i_back, "Zamknij") { close() }), app.dp(46), app.dp(46))
       addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = app.dp(12); marginEnd = app.dp(12) })
-      addView(app.glass(stage, 23f, LinearLayout(app).apply {
-        addView(app.icon(R.drawable.i_share, "Wyślij GIF") { now?.let { app.share(it) } }, app.dp(46), app.dp(46)); addView(app.icon(R.drawable.i_trash, "Usuń GIF") { now?.let { app.delete(listOf(it)) } }, app.dp(46), app.dp(46)) }), -2, app.dp(46))
+      addView(app.filmGlass(stage, 23f, LinearLayout(app).apply {
+        addView(app.filmIcon(R.drawable.i_share, "Wyślij GIF") { now?.let { app.share(it) } }, app.dp(46), app.dp(46)); addView(app.filmIcon(R.drawable.i_trash, "Usuń GIF") { now?.let { app.delete(listOf(it)) } }, app.dp(46), app.dp(46)) }), -2, app.dp(46))
     }
     val touch = GestureDetector(app, object : GestureDetector.SimpleOnGestureListener() {
       override fun onDown(e: MotionEvent) = true
@@ -35,7 +35,7 @@ class Gif(private val app: Main) {
   }
   fun insets(l: Int, t: Int, r: Int) = top.setPadding(l + app.dp(12), t + app.dp(8), r + app.dp(12), 0)
   fun open(v: Video, all: List<Video>) {
-    now = v; list = all; title.text = v.title; stop(); if (view.visibility != View.VISIBLE) fade(view, true); fade(top, true)
+    now = v; list = all; title.text = v.title; stop(); if (view.visibility != View.VISIBLE) fade(view, true); fade(top, true); app.bars()
     thread {
       val d = runCatching { ImageDecoder.decodeDrawable(ImageDecoder.createSource(app.contentResolver, v.uri)) { x, i, _ ->
         val k = maxOf(i.size.width, i.size.height) / 1600f; if (k > 1) x.setTargetSize((i.size.width / k).toInt().coerceAtLeast(1), (i.size.height / k).toInt().coerceAtLeast(1)) } }.getOrNull()
@@ -43,5 +43,5 @@ class Gif(private val app: Main) {
     }
   }
   private fun stop() { (image.drawable as? AnimatedImageDrawable)?.stop(); image.setImageDrawable(null) }
-  fun close() { now = null; fade(view, false); stop() }
+  fun close() { now = null; fade(view, false); stop(); app.bars() }
 }

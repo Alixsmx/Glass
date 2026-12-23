@@ -1,0 +1,5 @@
+<!-- Historia, statystyki i ciasteczka nie wychodzą z telefonu. -->
+<data-extraction-rules>
+  <cloud-backup><exclude domain="root"/><exclude domain="file"/><exclude domain="sharedpref"/><exclude domain="database"/></cloud-backup>
+  <device-transfer><exclude domain="database"/></device-transfer>
+</data-extraction-rules>

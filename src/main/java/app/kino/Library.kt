@@ -63,26 +63,26 @@ class Thumbs(private val context: Context, private val ready: () -> Unit) {
 
 class Thumb(context: Context, private val ratio: Float) : ImageView(context) {
   var tagText = ""; var progress = 0f; var picked: Boolean? = null; var empty = R.drawable.i_film
-  private val paint = Paint(Paint.ANTI_ALIAS_FLAG); private val font = TextView(context).style(11.5f, TEXT, 1).paint
-  init { scaleType = ScaleType.CENTER_CROP; background = round(if (look == AMOLED) SURFACE else 0xFF17171C.toInt(), context.dpf(18f)); clipToOutline = true
+  private val paint = Paint(Paint.ANTI_ALIAS_FLAG); private val font = TextView(context).style(11.5f, WHITE, 1).paint
+  init { scaleType = ScaleType.CENTER_CROP; background = round(if (look == AMOLED) SURFACE else if (light) 0xFFDFDFE5.toInt() else 0xFF17171C.toInt(), context.dpf(18f)); clipToOutline = true
     if (look != AMOLED) foreground = android.graphics.drawable.GradientDrawable().apply { cornerRadius = context.dpf(18f); setStroke(context.dp(1), 0x17FFFFFF) } }
   override fun onMeasure(w: Int, h: Int) { val x = MeasureSpec.getSize(w); setMeasuredDimension(x, (x * ratio).toInt()) }
   override fun onDraw(c: Canvas) {
-    if (drawable == null) context.getDrawable(empty)!!.run { val s = context.dp(28); setTint(0x55FFFFFF)
+    if (drawable == null) context.getDrawable(empty)!!.run { val s = context.dp(28); setTint(alpha(app.kino.TEXT, 0.33f))
       setBounds((this@Thumb.width - s) / 2, (this@Thumb.height - s) / 2, (this@Thumb.width + s) / 2, (this@Thumb.height + s) / 2); draw(c) }
     super.onDraw(c)
     if (tagText.isNotEmpty()) {
       val m = context.dpf(7f); val p = context.dpf(6f); val w = font.measureText(tagText); val h = context.dpf(20f); val b = height - m - if (progress > 0) context.dpf(3f) else 0f
       paint.color = 0xA6000000.toInt(); c.drawRoundRect(width - m - w - 2 * p, b - h, width - m, b, h / 3, h / 3, paint)
-      font.color = TEXT; c.drawText(tagText, width - m - p - w, b - h / 2 - (font.ascent() + font.descent()) / 2, font)
+      font.color = WHITE; c.drawText(tagText, width - m - p - w, b - h / 2 - (font.ascent() + font.descent()) / 2, font)
     }
     if (progress > 0) {
       val h = context.dpf(3f); paint.color = 0x66000000; c.drawRect(0f, height - h, width.toFloat(), height.toFloat(), paint)
-      paint.color = accent; c.drawRect(0f, height - h, width * progress, height.toFloat(), paint)
+      paint.color = shine; c.drawRect(0f, height - h, width * progress, height.toFloat(), paint)
     }
     picked?.let { on ->
       val r = context.dpf(11f); val x = context.dpf(9f) + r; paint.color = if (on) 0x73000000 else 0x33000000; c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
-      paint.color = if (on) accent else 0x66000000; c.drawCircle(x, x, r, paint); paint.style = Paint.Style.STROKE; paint.strokeWidth = context.dpf(if (on) 2.2f else 1.6f); paint.strokeCap = Paint.Cap.ROUND; paint.color = if (on) INK else TEXT
+      paint.color = if (on) shine else 0x66000000; c.drawCircle(x, x, r, paint); paint.style = Paint.Style.STROKE; paint.strokeWidth = context.dpf(if (on) 2.2f else 1.6f); paint.strokeCap = Paint.Cap.ROUND; paint.color = if (on) DARK else WHITE
       if (on) { c.drawLine(x - r * 0.42f, x + r * 0.04f, x - r * 0.1f, x + r * 0.36f, paint); c.drawLine(x - r * 0.1f, x + r * 0.36f, x + r * 0.45f, x - r * 0.3f, paint) } else c.drawCircle(x, x, r, paint)
       paint.style = Paint.Style.FILL
     }
@@ -102,14 +102,14 @@ class Library(private val app: Main, private val tap: (Item) -> Unit, private va
   override fun getItemViewType(i: Int) = when (getItem(i)) { is Item.Resume -> 0; is Item.Empty -> 1; is Item.News -> 3; else -> 2 }
 
   override fun onCreateViewHolder(parent: ViewGroup, type: Int): Cell {
-    val name = app.label("", if (type == 0) 18f else 14f, TEXT, if (type == 0) 2 else 1); val info = app.label("", 12.5f, if (type == 0) 0xFFD6D3CC.toInt() else MUTED)
+    val name = app.label("", if (type == 0) 18f else 14f, if (type == 0) WHITE else TEXT, if (type == 0) 2 else 1); val info = app.label("", 12.5f, if (type == 0) 0xFFD6D3CC.toInt() else MUTED)
     val cell = when (type) {
       0 -> {
         val wide = app.resources.configuration.orientation == 2; val thumb = Thumb(app, if (wide) 0.26f else 0.54f)
         Cell(FrameLayout(app).apply {
-          addView(thumb, box(-1, -2)); clipToOutline = true; background = round(BG, app.dpf(24f)); foreground = GlassView.rim(app.dpf(24f), app.dpf(1f))
+          addView(thumb, box(-1, -2)); clipToOutline = true; background = round(DARK, app.dpf(24f)); foreground = GlassView.rim(app.dpf(24f), app.dpf(1f))
           addView(LinearLayout(app).apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.BOTTOM; background = fadeOut(BG, false, 0.92f); setPadding(app.dp(16), app.dp(56), app.dp(14), app.dp(16))
+            gravity = Gravity.CENTER_VERTICAL or Gravity.BOTTOM; background = fadeOut(0xFF08080B.toInt(), false, 0.92f); setPadding(app.dp(16), app.dp(56), app.dp(14), app.dp(16))
             addView(LinearLayout(app).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(info, LinearLayout.LayoutParams(-2, -2).apply { topMargin = app.dp(5) }) }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(PlayButton(app).apply { isClickable = false; setOnTouchListener(null); if (look != COLOR) background = round(0x33FFFFFF, app.dpf(24f)) }, LinearLayout.LayoutParams(app.dp(48), app.dp(48)).apply { marginStart = app.dp(10) })
           }, box(-1, -2, Gravity.BOTTOM, 0, 0, 0, app.dp(3)))
@@ -122,7 +122,7 @@ class Library(private val app: Main, private val tap: (Item) -> Unit, private va
         info.apply { style(14.5f, INK, 1); background = round(accent, app.dpf(14f)); setPadding(app.dp(20), app.dp(13), app.dp(20), app.dp(13)) }; addView(info)
       }, null, name, info)
       3 -> Cell(LinearLayout(app).apply {
-        gravity = Gravity.CENTER_VERTICAL; background = round(if (look == AMOLED) SURFACE else 0x24FFFFFF, app.dpf(22f)); clipToOutline = true; foreground = GlassView.rim(app.dpf(22f), app.dpf(1f)); setPadding(app.dp(16), app.dp(12), app.dp(12), app.dp(12))
+        gravity = Gravity.CENTER_VERTICAL; background = round(if (look == AMOLED) SURFACE else if (light) 0x99FFFFFF.toInt() else 0x24FFFFFF, app.dpf(22f)); clipToOutline = true; foreground = GlassView.rim(app.dpf(22f), app.dpf(1f)); setPadding(app.dp(16), app.dp(12), app.dp(12), app.dp(12))
         addView(LinearLayout(app).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(info, LinearLayout.LayoutParams(-2, -2).apply { topMargin = app.dp(4) }) }, LinearLayout.LayoutParams(0, -2, 1f))
         addView(app.label("Aktualizuj", 14f, INK, 1).apply { background = round(accent, app.dpf(19f)); gravity = Gravity.CENTER; setPadding(app.dp(16), 0, app.dp(16), 0) }, LinearLayout.LayoutParams(-2, app.dp(38)).apply { marginStart = app.dp(10) })
       }, null, name, info)
@@ -157,6 +157,7 @@ class Library(private val app: Main, private val tap: (Item) -> Unit, private va
     }
   }
   private fun image(cell: Cell, uri: Uri?) { thumbs.into(cell.thumb!!, uri); cell.thumb.invalidate() }
-  companion object { fun size(b: Long) = if (b >= 1_000_000_000) "%.1f GB".format(b / 1e9).replace('.', ',') else "${(b / 1e6).toInt().coerceAtLeast(1)} MB" }
+  companion object { fun size(b: Long) = if (b >= 1_000_000_000) "%.1f GB".format(b / 1e9).replace('.', ',') else "${(b / 1e6).toInt().coerceAtLeast(if (b > 0) 1 else 0)} MB"
+    fun files(n: Int) = if (n == 1) "plik" else if (n % 10 in 2..4 && n % 100 !in 12..14) "pliki" else "plików" }
   private fun films(n: Int) = "$n " + if (n == 1) "film" else if (n % 10 in 2..4 && n % 100 !in 12..14) "filmy" else "filmów"
 }

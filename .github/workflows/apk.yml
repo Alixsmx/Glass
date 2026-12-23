@@ -1,77 +1,71 @@
 name: APK
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   workflow_dispatch:
-permissions:
-  contents: write
+permissions: {}
 concurrency:
   group: apk
-defaults:
-  run:
-    shell: bash
 jobs:
+  # Buduje kod i biblioteki bez dostępu do klucza podpisu i bez prawa zapisu w repozytorium.
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
-
-      - name: Rozpakuj najnowszy ZIP
-        run: |
-          shopt -s nullglob
-          zips=(*.zip)
-          if [ ${#zips[@]} -eq 0 ]; then echo "Brak ZIP, buduję obecne pliki"; exit 0; fi
-          Z=$(for f in "${zips[@]}"; do echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -n | tail -n 1 | cut -d' ' -f2-)
-          echo "Rozpakowuję: $Z"
-          unzip -oq "$Z" -d /tmp/z
-          G=$(find /tmp/z -name build.gradle -not -path '*/__MACOSX/*' | head -n 1)
-          if [ -z "$G" ] || [ ! -d "$(dirname "$G")/src" ]; then echo "::error::W ZIP nie ma projektu aplikacji"; exit 1; fi
-          D=$(dirname "$G")
-          rm -rf "$D/.github" src docs
-          cp -a "$D"/. .
-          rm -f -- *.zip
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if ! git diff --cached --quiet; then
-            git commit -m "Aktualizacja z $Z"
-            git pull --rebase
-            git push
-          fi
-
-      - uses: actions/setup-java@v4
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: 17
-
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: '8.14.3'
+      - run: gradle assembleRelease --stacktrace
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apk
+          path: build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Buduj APK
-        run: gradle assembleDebug --stacktrace 2>&1 | tee build.log
-
-      - name: Pokaż błędy
-        if: failure()
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: apk
+          path: apk
+      - name: Podpisz prywatnym kluczem
+        env:
+          SIGN_KEY: ${{ secrets.SIGN_KEY }}
         run: |
-          [ -f build.log ] || exit 0
-          {
-            echo '### Błędy (skopiuj i wklej)'
-            echo '```'
-            grep -E '^e:|error:|What went wrong|Could not' -A3 build.log | head -n 60
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Opublikuj APK z opisem zmian
+          mv apk/*.apk FH-odtwarzacz.apk
+          if [ -z "$SIGN_KEY" ]; then echo "::warning::Brak sekretu SIGN_KEY, więc APK ma podpis publicznym kluczem testowym"; exit 0; fi
+          umask 077; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+          read -r P D <<< "$SIGN_KEY"; export P; echo "$D" | base64 -d > "$T/k.p12"
+          B=$(ls -d "$ANDROID_HOME"/build-tools/3[4-9]* | sort -V | tail -n 1)
+          "$B/apksigner" sign --ks debug.keystore --ks-pass pass:android --next-signer --ks "$T/k.p12" --ks-pass env:P \
+            --lineage signing/lineage.bin --rotation-min-sdk-version 28 FH-odtwarzacz.apk
+          "$B/apksigner" verify --min-sdk-version 29 --print-certs FH-odtwarzacz.apk | tee cert.txt
+          grep -q 678eb0d7cdb0c437ede1914f3bdd5b838a2d4a925479684bd94c169fa6173ad5 cert.txt
+      - name: Opublikuj z opisem zmian
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           V=$(grep -oP "versionName '\K[^']+" build.gradle)
           if gh release view "v$V" >/dev/null 2>&1; then echo "::notice::Wersja $V jest już wydana. Podbij versionName, aby wydać nową"; exit 0; fi
           awk -v v="## $V" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "::error::Brak opisu wersji $V w CHANGELOG.md"; exit 1; }
-          cp build/outputs/apk/debug/*.apk FH-odtwarzacz.apk
-          gh release create "v$V" FH-odtwarzacz.apk --latest --target "$(git rev-parse HEAD)" --title "FH odtwarzacz $V" --notes-file notes.md
+          gh release create "v$V" FH-odtwarzacz.apk --latest --target "$GITHUB_SHA" --title "FH odtwarzacz $V" --notes-file notes.md

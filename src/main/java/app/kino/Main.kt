@@ -24,8 +24,8 @@ import java.net.URL
 import kotlin.concurrent.thread
 
 const val FAV = "Ulubione"
-const val DANGER = 0xFFFF8A7A.toInt()
 private val KINDS = listOf("Wszystko", "MP4", "GIF", "Inne", "Pobrane")
+private val SORTS = listOf("Najnowsze", "Nazwa", "Rozmiar", "Długość", "Najstarsze")
 private val LOOKS = listOf("Szkło", "AMOLED", "Kolor")
 
 @UnstableApi
@@ -48,6 +48,8 @@ class Main : Activity() {
   private lateinit var head: FrameLayout
   private lateinit var title: TextView
   private lateinit var search: EditText
+  private lateinit var free: TextView
+  private lateinit var names: View
   private lateinit var buttons: LinearLayout
   private lateinit var action: ImageView
   private lateinit var back: ImageView
@@ -57,7 +59,7 @@ class Main : Activity() {
   private lateinit var load: View
   private lateinit var pill: TextView
   private var videos = listOf<Video>(); private var loaded = false
-  private var kind = 0; private val picks = LinkedHashSet<String>(); private var picking = false; private var doomed = listOf<Video>()
+  private var kind = 0; private val picks = LinkedHashSet<String>(); private var picking = false; private var only: List<String>? = null; private var doomed = listOf<Video>()
   private var update: Update? = null; private var percent: Int? = null; private var apk: File? = null
   private var tab = 0; private var album: String? = null; private var searching = false; private var scrolled = 0
   private val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
@@ -66,7 +68,7 @@ class Main : Activity() {
 
   override fun onCreate(state: Bundle?) {
     super.onCreate(state)
-    setLook(opt("look"), opt("accent"))
+    setLook(opt("look"), opt("accent"), when (opt("mode")) { 0 -> false; 1 -> true; else -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES })
     window.statusBarColor = 0; window.navigationBarColor = 0; window.isNavigationBarContrastEnforced = false
     window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
     root = FrameLayout(this).apply { setBackgroundColor(BG) }
@@ -102,7 +104,7 @@ class Main : Activity() {
     head = FrameLayout(this).apply {
       addView(LinearLayout(context).apply {
         gravity = Gravity.CENTER_VERTICAL; addView(back, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginStart = -dp(10) })
-        addView(title, LinearLayout.LayoutParams(0, -2, 1f)); addView(search, LinearLayout.LayoutParams(0, dp(46), 1f)); addView(buttons)
+        free = label("", 12f, MUTED); addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(title); addView(free) }.also { names = it }, LinearLayout.LayoutParams(0, -2, 1f)); addView(search, LinearLayout.LayoutParams(0, dp(46), 1f)); addView(buttons)
       }, -1, -1)
     }
     root.addView(head, box(-1, dp(56), Gravity.TOP))
@@ -120,11 +122,11 @@ class Main : Activity() {
         tool(R.drawable.i_playlist, "Do playlisty") { chosen()?.let { addAll(it) } }, tool(R.drawable.i_share, "Wyślij") { chosen()?.let { share(it) } }, eraser).forEach { addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
     }).apply { visibility = View.GONE; isClickable = true }; root.addView(tools, box(-1, dp(64), Gravity.BOTTOM))
     root.addView(gif.view, -1, -1); root.addView(web.view, -1, -1); root.addView(player.view, FrameLayout.LayoutParams(-1, -1))
-    pill = label("", 14f, TEXT, 1).apply { isSingleLine = false; maxLines = 2; gravity = Gravity.CENTER; background = round(0xF0222228.toInt(), dpf(22f)).apply { setStroke(dp(1), 0x26FFFFFF) }; setPadding(dp(18), dp(11), dp(18), dp(11)); elevation = dpf(20f); visibility = View.GONE }
+    pill = label("", 14f, TEXT, 1).apply { isSingleLine = false; maxLines = 2; gravity = Gravity.CENTER; background = round(if (light) 0xF5FFFFFF.toInt() else 0xF0222228.toInt(), dpf(22f)).apply { setStroke(dp(1), if (light) 0x1F000000 else 0x26FFFFFF) }; setPadding(dp(18), dp(11), dp(18), dp(11)); elevation = dpf(20f); visibility = View.GONE }
     root.addView(pill, box(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, dp(24), 0, dp(24)))
     setContentView(root); bars()
 
-    Loader.listener = ::progress; progress(null, false)
+    Loader.listener = ::progress; Loader.restore(applicationContext); progress(null, false)
     root.setOnApplyWindowInsetsListener { _, i -> layout(i); i }
     root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob -> if ((r - l != or - ol || b - t != ob - ot) && !isInPictureInPictureMode) root.post { root.requestApplyInsets(); player.insets(edges[0], edges[1], edges[2], edges[3]) } }
     if (!allowed) requestPermissions(arrayOf(permission), 1)
@@ -154,7 +156,7 @@ class Main : Activity() {
   fun bars() {
     val hide = player.immersive || web.fullscreen
     window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-      if (hide) View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY else 0
+      if (hide) View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY else if (light && !player.full && !gif.shown) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0
   }
   /** Tytuł maleje razem z przewijaniem. */
   private fun shrink() {
@@ -177,11 +179,34 @@ class Main : Activity() {
   fun save(f: Film) = web.save(f)
   private fun progress(text: String?, fresh: Boolean) {
     text?.let { notice(it) }; if (fresh) reload()
-    val j = Loader.current; ring.percent = j?.percent ?: 0; ring.visibility = if (j == null && Loader.waiting.isEmpty()) View.GONE else View.VISIBLE; load.visibility = ring.visibility
+    ring.percent = (Loader.current ?: Loader.jobs.firstOrNull())?.percent ?: 0; ring.visibility = if (Loader.jobs.isEmpty()) View.GONE else View.VISIBLE; load.visibility = ring.visibility
   }
-  private fun loads() = sheet("Pobieranie") {
-    (listOfNotNull(Loader.current) + Loader.waiting).forEach { j -> row(R.drawable.i_close, j.name, if (j === Loader.current) j.text else "Czeka") { it.close(); Loader.stop(j) } }
-    note("Dotknij filmu, aby anulować. Pobieranie działa też po wyjściu z aplikacji.")
+  private fun loads(): Sheet = sheet("Pobieranie") {
+    if (Loader.jobs.isEmpty()) note("Nic się teraz nie pobiera.") else note("Dotknij filmu, aby zmienić kolejność, wstrzymać albo wznowić.")
+    Loader.jobs.forEach { j -> row(when (j.state) { Job.RUN -> R.drawable.i_download; Job.PAUSE -> R.drawable.i_pause; Job.FAIL -> R.drawable.i_reload; else -> R.drawable.i_queue }, j.name, j.text) { it.close(); jobMenu(j) } }
+    row(R.drawable.i_clock, "Historia pobrań", "${History.list(this@Main).size}") { it.close(); history() }
+  }
+  private fun jobMenu(j: Job) = sheet(j.name) {
+    if (j !in Loader.jobs) return@sheet note("To pobieranie już się zakończyło.")
+    note(if (j.state == Job.FAIL) "Przerwane: ${j.error}" else j.text)
+    if (j.state == Job.RUN || j.state == Job.WAIT) row(R.drawable.i_pause, "Wstrzymaj") { it.close(); Loader.pause(this@Main, j) }
+    else row(R.drawable.i_play, "Wznów od ${j.percent}%") { it.close(); Loader.resume(this@Main, j) }
+    if (j.state != Job.RUN && Loader.jobs.size > 1) row(R.drawable.i_next, "Pobierz teraz") { it.close(); Loader.first(this@Main, j) }
+    val at = Loader.jobs.indexOf(j)
+    if (at > 0) row(R.drawable.i_up, "Przesuń wyżej") { it.close(); Loader.move(this@Main, j, -1); loads() }
+    if (at < Loader.jobs.size - 1) row(R.drawable.i_down, "Przesuń niżej") { it.close(); Loader.move(this@Main, j, 1); loads() }
+    row(R.drawable.i_trash, "Anuluj i usuń pobraną część", tint = DANGER) { it.close(); Loader.cancel(this@Main, j) }
+  }
+  private fun history(): Sheet = sheet("Historia pobrań") {
+    val list = History.list(this@Main); if (list.isEmpty()) return@sheet note("Pobrane filmy pojawią się tutaj. Historia zostaje tylko w tym telefonie.")
+    val day = java.text.SimpleDateFormat("d.MM", java.util.Locale("pl"))
+    list.take(60).forEach { e -> row(R.drawable.i_film, e.name, day.format(e.time)) { it.close(); entry(e) } }
+    row(R.drawable.i_trash, "Wyczyść historię", tint = DANGER) { it.close(); History.clear(this@Main); notice("Historia wyczyszczona") }
+  }
+  private fun entry(e: History.Entry) = sheet(e.name) {
+    note("${java.text.SimpleDateFormat("d MMMM yyyy, HH:mm", java.util.Locale("pl")).format(e.time)}\nŹródło: ${e.host.ifEmpty { "nieznane" }}\nJakość: ${e.quality}\nRozmiar: ${Library.size(e.size)}")
+    val v = videos.firstOrNull { it.uri.toString() == e.uri }
+    if (v != null) row(R.drawable.i_play, "Odtwórz") { it.close(); player.open(v, listOf(v)) } else note("Tego pliku nie ma już w bibliotece filmów.")
   }
 
   override fun onConfigurationChanged(c: Configuration) {
@@ -207,8 +232,9 @@ class Main : Activity() {
       while (it.moveToNext()) { val name = it.getString(1) ?: "film"; val path = it.getString(5) ?: ""
         list += it.getLong(3) to Video(ContentUris.withAppendedId(base, it.getLong(0)), name, it.getLong(2), if (gifs) 0 else it.getLong(6), if (gifs) GIF else if (it.getString(4) == "video/mp4") MP4 else OTHER, "KinoGlass" in path || "FH odtwarzacz" in path) }
     } }.isSuccess
-    val ok = read(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, false); if (Build.VERSION.SDK_INT >= 34 || checkSelfPermission(images) == PackageManager.PERMISSION_GRANTED) read(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
-    runOnUiThread { if (ok && !isDestroyed) { videos = list.sortedByDescending { it.first }.map { it.second }; loaded = true; if (picking) { picks.retainAll(videos.mapTo(HashSet()) { it.uri.toString() }); marked() } else show() } }
+    val ok = read(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, false); read( // bez zgody na zdjęcia widać tylko GIF-y zrobione tutaj
+      MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
+    runOnUiThread { if (ok && !isDestroyed) { videos = list.sortedByDescending { it.first }.map { it.second }; loaded = true; if (picking) { picks.retainAll(videos.mapTo(HashSet()) { it.uri.toString() }); marked() } else { heads(); show() } } }
   } }
   fun refresh() { if (::library.isInitialized && !isDestroyed) { player.refresh(); show() } }
   private fun names() = listOf(FAV) + prefs.getStringSet("albums", emptySet())!!.sorted()
@@ -216,9 +242,10 @@ class Main : Activity() {
   private fun position(v: Video) = prefs.getLong("p:${v.uri}", 0)
   private fun clip(v: Video) = Item.Clip(v, if (v.duration > 0) (position(v) / v.duration.toFloat()).coerceIn(0f, 1f) else 0f, if (picking) v.uri.toString() in picks else null)
   private fun visible(): List<Video> {
+    only?.let { keys -> val at = keys.withIndex().associate { it.value to it.index }; return videos.filter { it.uri.toString() in at }.sortedBy { at[it.uri.toString()] } }
     val filter = if (tab == 2) FAV else album; val own = filter?.let { items(it) }; val q = search.text.toString().trim().lowercase()
     val list = videos.filter { (own == null || it.uri.toString() in own) && (tab != 0 || kind == 0 || (if (kind == 4) it.mine else it.kind == kind)) && (!searching || q.isEmpty() || q in it.title.lowercase()) }
-    return when (opt("sort")) { 1 -> list.sortedBy { it.title.lowercase() }; 2 -> list.sortedByDescending { it.size }; else -> list }
+    return when (opt("sort")) { 1 -> list.sortedBy { it.title.lowercase() }; 2 -> list.sortedByDescending { it.size }; 3 -> list.sortedByDescending { it.duration }; 4 -> list.reversed(); else -> list }
   }
 
   private fun go(t: Int, open: String? = null) {
@@ -231,14 +258,15 @@ class Main : Activity() {
   /** Nagłówek zależny od miejsca, wyszukiwania i zaznaczania. */
   private fun heads() {
     fun show(v: View, on: Boolean) { v.visibility = if (on) View.VISIBLE else View.GONE }
+    free.text = runCatching { "Wolne ${Library.size(StatFs(Environment.getExternalStorageDirectory().path).availableBytes)}" }.getOrDefault("")
     title.text = if (picking) "Zaznaczono ${picks.size}" else album ?: listOf("Filmy", "Playlisty", FAV)[tab]
-    show(title, picking || !searching); show(search, searching && !picking); show(buttons, !picking && !searching); show(back, picking || searching || album != null); show(kinds, tab == 0)
+    show(names, picking || !searching); show(free, tab == 0 && !picking && only == null && free.text.isNotEmpty()); show(search, searching && !picking); show(buttons, !picking && !searching); show(back, picking || searching || album != null); show(kinds, tab == 0 && only == null)
     show(action, tab != 1 || album != null); action.setImageResource(if (album == null) R.drawable.i_select else R.drawable.i_more); action.contentDescription = if (album == null) "Zaznacz" else "Opcje playlisty"
     place()
   }
   // ---- zaznaczanie i usuwanie ----
   private fun pick(on: Boolean, first: Video? = null) {
-    picking = on; picks.clear(); first?.let { picks += it.uri.toString() }; fade(nav, !on, 24); fade(tools, on, 24); marked()
+    picking = on; if (!on) only = null; picks.clear(); first?.let { picks += it.uri.toString() }; fade(nav, !on, 24); fade(tools, on, 24); marked()
   }
   private fun marked() { heads(); val n = videos.filter { it.uri.toString() in picks }.sumOf { it.size }; eraser.text = if (picks.isEmpty()) "Usuń" else "Usuń ${Library.size(n)}"; show() }
   private fun mark(v: Video) { val k = v.uri.toString(); if (!picks.add(k)) picks.remove(k); marked() }
@@ -246,9 +274,13 @@ class Main : Activity() {
   /** Usuwa pliki z telefonu na stałe. O potwierdzenie prosi system, a na Androidzie 10 aplikacja. */
   fun delete(list: List<Video>) {
     doomed = list.filter { it.size >= 0 }.take(2000); if (doomed.isEmpty()) return
-    if (Build.VERSION.SDK_INT >= 30) runCatching { startIntentSenderForResult(MediaStore.createDeleteRequest(contentResolver, doomed.map { it.uri }).intentSender, 5, null, 0, 0, 0) }.onFailure { notice("Nie można usunąć tych plików") }
-    else sheet("Usunąć z telefonu?") { note("Tych plików nie da się przywrócić: ${doomed.size}."); button("Usuń na stałe") { erase() } }
+    if (doomed.size == 1 && Build.VERSION.SDK_INT >= 30) return ask() // jeden plik potwierdza sam system
+    val gifs = doomed.count { it.kind == GIF }
+    sheet("Usunąć ${doomed.size} ${Library.files(doomed.size)}?") {
+      note("Zwolnisz ${Library.size(doomed.sumOf { it.size })}. Filmy: ${doomed.size - gifs}, GIF-y: $gifs. Tych plików nie da się przywrócić."); note(doomed.take(5).joinToString("\n") { "•  ${it.title}" } + if (doomed.size > 5) "\ni jeszcze ${doomed.size - 5}" else "", TEXT)
+      button("Usuń na stałe") { if (Build.VERSION.SDK_INT >= 30) ask() else erase() } }
   }
+  private fun ask() { runCatching { startIntentSenderForResult(MediaStore.createDeleteRequest(contentResolver, doomed.map { it.uri }).intentSender, 5, null, 0, 0, 0) }.onFailure { notice("Nie można usunąć tych plików") } }
   private fun erase() { val list = doomed; thread {
     for (v in list) try { contentResolver.delete(v.uri, null, null) } catch (e: Exception) {
       val ask = (e as? android.app.RecoverableSecurityException)?.userAction?.actionIntent?.intentSender
@@ -258,12 +290,50 @@ class Main : Activity() {
   } }
   private fun gone(list: List<Video>) {
     val keys = list.mapTo(HashSet()) { it.uri.toString() }; if (player.current?.uri.toString() in keys) player.close(); if (gif.shown) gif.close()
-    prefs.edit().apply { keys.forEach { remove("p:$it") }; names().forEach { putStringSet("a:$it", items(it) - keys) } }.apply()
+    prefs.edit().apply { keys.forEach { remove("p:$it"); remove("f:$it"); remove("w:$it") }; names().forEach { putStringSet("a:$it", items(it) - keys) } }.apply()
     videos = videos.filter { it.uri.toString() !in keys }; if (picking) pick(false) else show()
     notice("Usunięto ${list.size} · zwolniono ${Library.size(list.sumOf { it.size })}")
   }
   @Deprecated("Deprecated in Java")
-  public override fun onActivityResult(code: Int, result: Int, data: Intent?) { if (code == 5 && result == RESULT_OK) { if (Build.VERSION.SDK_INT >= 30) gone(doomed) else erase() } }
+  public override fun onActivityResult(code: Int, result: Int, data: Intent?) { 
+    if (result != RESULT_OK) return
+    if (code == 5) { if (Build.VERSION.SDK_INT >= 30) gone(doomed) else erase() }
+    if (code == 6) renaming?.let { (v, name) -> rename(v, name, false) }
+  }
+
+  // ---- zmiana nazwy ----
+  private var renaming: Pair<Video, String>? = null
+  private fun rename(v: Video) = sheet("Zmień nazwę") {
+    val input = field("Nazwa", v.name.substringBeforeLast('.')); val ext = v.name.substringAfterLast('.', "")
+    button("Zapisz") { val n = input.text.toString().replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ").trim().trimStart('.').take(120); if (n.isEmpty()) notice("Wpisz nazwę") else rename(v, if (ext.isEmpty()) n else "$n.$ext", true) }
+  }
+  /** Cudzych plików nie wolno zmieniać bez zgody, więc przy pierwszej odmowie pyta o nią system. */
+  private fun rename(v: Video, name: String, first: Boolean) {
+    if (name == v.name) return
+    try {
+      check(contentResolver.update(v.uri, ContentValues().apply { put("_display_name", name) }, null, null) > 0); notice("Zmieniono nazwę"); reload()
+    } catch (e: Exception) {
+      val ask = if (!first) null else if (Build.VERSION.SDK_INT >= 30 && e is SecurityException) runCatching { MediaStore.createWriteRequest(contentResolver, listOf(v.uri)).intentSender }.getOrNull() else (e as? android.app.RecoverableSecurityException)?.userAction?.actionIntent?.intentSender
+      renaming = v to name
+      if (ask == null || runCatching { startIntentSenderForResult(ask, 6, null, 0, 0, 0) }.isFailure) notice("Nie można zmienić nazwy. Sprawdź, czy taki plik już nie istnieje")
+    }
+  }
+
+  // ---- porządki ----
+  private fun doubles() { notice("Szukam duplikatów", true); val list = videos
+    thread { var last = -1; val same = Doubles.find(this, list) { p -> if (p != last) { last = p; notice("Porównuję pliki $p%", true) } }; val empty = Doubles.empty(this, list)
+      runOnUiThread { if (isDestroyed) return@runOnUiThread
+        if (same.isEmpty() && empty.isEmpty()) return@runOnUiThread notice("Nie ma duplikatów ani pustych plików")
+        // Lista jest od najnowszych, więc ostatni w grupie to oryginał i on zostaje.
+        if (tab != 0 || album != null) go(0); pick(true); only = (same.flatten() + empty).map { it.uri.toString() }; same.forEach { g -> g.dropLast(1).forEach { picks += it.uri.toString() } }; empty.forEach { picks += it.uri.toString() }; marked()
+        notice("Zaznaczyłem kopie i puste pliki. Po jednym oryginale zostaje") } } }
+  private fun stats() = sheet("Statystyki") {
+    row(R.drawable.i_clock, "Dzisiaj", Stats.text(Stats.days(prefs, 1))) {}; row(R.drawable.i_chart, "Ostatnie 7 dni", Stats.text(Stats.days(prefs, 7))) {}; row(R.drawable.i_film, "Łącznie", Stats.text(prefs.getLong("sum", 0))) {}
+    val top = videos.map { it to prefs.getLong("w:${it.uri}", 0) }.filter { it.second >= 60_000 }.sortedByDescending { it.second }.take(3)
+    if (top.isNotEmpty()) note("Najdłużej oglądane"); top.forEach { (v, t) -> row(R.drawable.i_play, v.title, Stats.text(t)) { it.close(); player.open(v, listOf(v)) } }
+    note("Liczy się tylko w tym telefonie i nigdzie nie jest wysyłane.")
+    row(R.drawable.i_trash, "Wyczyść statystyki", tint = DANGER) { it.close(); Stats.clear(prefs); notice("Statystyki wyczyszczone") }
+  }
 
   // ---- aktualizacje ----
   private fun checkUpdate(tell: Boolean = false) {
@@ -326,7 +396,7 @@ class Main : Activity() {
     is Item.Resume -> player.open(x.video, videos.filter { it.kind != GIF })
     is Item.Clip -> if (picking) mark(x.video) else {
       getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0); val (gifs, films) = visible().partition { it.kind == GIF }
-      if (x.video.kind == GIF) { player.exo.pause(); gif.open(x.video, gifs) } else player.open(x.video, films)
+      if (x.video.kind == GIF) { player.exo.pause(); gif.open(x.video, gifs) } else player.open(x.video, films, album != null || tab == 2)
     }
     is Item.News -> news()
     is Item.Album -> go(1, x.name)
@@ -351,6 +421,7 @@ class Main : Activity() {
     if (position(v) > 0) row(R.drawable.i_reload, "Zacznij od początku") { prefs.edit().remove("p:${v.uri}").apply(); it.close(); player.open(v, visible().filter { x -> x.kind != GIF }) }
     row(R.drawable.i_share, if (v.kind == GIF) "Wyślij GIF" else "Wyślij film") { it.close(); share(v) }
     if (v.kind != GIF) row(R.drawable.i_link, "Utwórz link") { it.close(); confirmLink(v) }
+    row(R.drawable.i_edit, "Zmień nazwę") { it.close(); rename(v) }
     row(R.drawable.i_select, "Zaznacz kilka") { it.close(); pick(true, v) }
     row(R.drawable.i_trash, "Usuń z telefonu", tint = DANGER) { it.close(); delete(listOf(v)) }
   }
@@ -370,7 +441,7 @@ class Main : Activity() {
     if (name != FAV) {
       val others = prefs.getStringSet("albums", emptySet())!! - name
       row(R.drawable.i_edit, "Zmień nazwę") { it.close(); askName("Zmień nazwę") { new ->
-        prefs.edit().putStringSet("a:$new", items(name).toSet()).remove("a:$name").apply(); saveNames(others + new); if (album == name) go(1, new) else show() } }
+        prefs.edit().putStringSet("a:$new", items(name).toSet()).remove("a:$name").apply(); saveNames(others + new); if (album == name) go(1, new) else { heads(); show() } } }
       row(R.drawable.i_trash, "Usuń playlistę", tint = DANGER) { it.close(); sheet("Usunąć playlistę?") {
         note("Filmy z playlisty „$name” zostaną na telefonie."); button("Usuń playlistę") { saveNames(others); prefs.edit().remove("a:$name").apply(); if (album != null) go(1) else show() } } }
     }
@@ -396,9 +467,13 @@ class Main : Activity() {
     fun switch(icon: Int, name: String, key: String, def: Int) = row(icon, name, toggle = opt(key, def) == 1) { val n = 1 - opt(key, def); prefs.edit().putInt(key, n).apply(); n == 1 }
     if (!film) {
     cycle(R.drawable.i_grid, "Kolumny", "cols", 1, listOf("1", "2", "3")) { (grid.layoutManager as GridLayoutManager).spanCount = columns() }
-    cycle(R.drawable.i_sort, "Sortowanie", "sort", 0, listOf("Najnowsze", "Nazwa", "Rozmiar")) { show() }
+    row(R.drawable.i_sort, "Sortowanie", SORTS[opt("sort")]) { it.close(); sheet("Sortowanie") { chips(SORTS, opt("sort"), 3) { n -> prefs.edit().putInt("sort", n).apply(); show { grid.scrollToPosition(0) } } } }
     row(R.drawable.i_drop, "Motyw", LOOKS[look]) { it.close(); looks() }
     row(R.drawable.i_play, "Odtwarzacz", "Zmień") { it.close(); settings(true) }
+    row(R.drawable.i_download, "Pobieranie", if (Loader.jobs.isEmpty()) "Historia" else "${Loader.jobs.size}") { it.close(); loads() }
+    row(R.drawable.i_copy, "Znajdź duplikaty") { it.close(); doubles() }
+    row(R.drawable.i_chart, "Statystyki", Stats.text(Stats.days(prefs, 7))) { it.close(); stats() }
+    row(R.drawable.i_shield, "Wyczyść dane przeglądarki") { it.close(); sheet("Wyczyścić dane przeglądarki?") { note("Znikną ciasteczka, zapisane logowania i pamięć stron. Filmy i playlisty zostaną."); button("Wyczyść") { web.forget(); notice("Dane przeglądarki usunięte") } } }
     row(R.drawable.i_reload, "Aktualizacje", BuildConfig.VERSION_NAME) { it.close(); notice("Sprawdzam aktualizacje"); checkUpdate(true) }
     return@sheet
     }
@@ -406,6 +481,8 @@ class Main : Activity() {
     cycle(R.drawable.i_hold, "Przytrzymanie", "hold", 1, Player.HOLDS.map { Player.speedName(it) })
     cycle(R.drawable.i_speed, "Domyślna prędkość", "speed", 2, Player.SPEEDS.map { Player.speedName(it) }) { player.speed = Player.SPEEDS[opt("speed", 2)] }
     switch(R.drawable.i_resume, "Wznawianie", "resume", 1)
+    switch(R.drawable.i_volume, "Dźwięk w tle", "back", 1)
+    switch(R.drawable.i_tune, "Osobno dla każdego filmu", "each", 1)
     switch(R.drawable.i_pip, "Automatyczne okienko", "pip", 1)
     switch(R.drawable.i_repeat, "Powtarzanie", "loop", 0)
     switch(R.drawable.i_queue, "Następny film", "next", 0)
@@ -415,6 +492,7 @@ class Main : Activity() {
   private fun looks() = sheet("Motyw") {
     note("Szkło przepuszcza kolory filmów, AMOLED jest całkiem czarny, a Kolor dodaje wybrany akcent.")
     chips(LOOKS, look, 3) { restyle(it, opt("accent")) }
+    if (look != AMOLED) chips(listOf("Ciemny", "Jasny", "Jak telefon"), opt("mode"), 3) { prefs.edit().putInt("mode", it).apply(); restyle(look, opt("accent")) }
     if (look == COLOR) chips(listOf("Bursztyn", "Koral", "Mięta", "Błękit"), opt("accent") % 4) { restyle(COLOR, it) }
   }
   private fun restyle(l: Int, color: Int) { prefs.edit().putInt("look", l).putInt("accent", color).apply(); ui.postDelayed({ recreate() }, 220) }
@@ -485,7 +563,8 @@ class Main : Activity() {
   override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) { if (code == 1) { prefs.edit().putBoolean("asked", true).apply(); show(); reload() }; if (code == 3) { prefs.edit().putBoolean("asked2", true).apply(); show(); reload() } }
   override fun onUserLeaveHint() { if (opt("pip", 1) == 1 && player.exo.isPlaying) player.pip() }
   override fun onPictureInPictureModeChanged(on: Boolean, c: Configuration) { super.onPictureInPictureModeChanged(on, c); pill.visibility = View.GONE; player.pipChanged(on) }
-  override fun onStop() { super.onStop(); player.savePosition(); player.exo.pause() }
+  override fun onStop() { super.onStop(); player.savePosition(); if (opt("back", 1) == 1 && player.exo.isPlaying && !isInPictureInPictureMode && !isChangingConfigurations) player.background(true) else player.exo.pause() }
+  override fun onStart() { super.onStart(); player.background(false) }
   override fun onDestroy() { super.onDestroy(); if (isFinishing) Loader.listener = null; ui.removeCallbacksAndMessages(null); library.thumbs.stop(); web.close(); player.release() }
   @Deprecated("Deprecated in Java")
   override fun onBackPressed() {

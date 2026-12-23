@@ -1,0 +1,10 @@
+<!-- Część stron z filmami działa tylko po http, ale własne połączenia aplikacji zawsze są szyfrowane. -->
+<network-security-config>
+  <base-config cleartextTrafficPermitted="true"/>
+  <domain-config cleartextTrafficPermitted="false">
+    <domain includeSubdomains="true">github.com</domain>
+    <domain includeSubdomains="true">githubusercontent.com</domain>
+    <domain includeSubdomains="true">catbox.moe</domain>
+    <domain includeSubdomains="true">easylist.to</domain>
+  </domain-config>
+</network-security-config>

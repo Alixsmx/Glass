@@ -1,0 +1,10 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups: { akcje: { patterns: ['*'] } }
+  - package-ecosystem: gradle
+    directory: /
+    schedule: { interval: monthly }
+    groups: { biblioteki: { patterns: ['*'] } }

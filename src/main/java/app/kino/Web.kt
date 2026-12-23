@@ -183,7 +183,7 @@ class Web(private val app: Main) {
   private fun create() = WebView(app).apply {
     setBackgroundColor(BG)
     settings.apply { javaScriptEnabled = true; domStorageEnabled = true; setSupportMultipleWindows(true); javaScriptCanOpenWindowsAutomatically = false
-      useWideViewPort = true; loadWithOverviewMode = true; builtInZoomControls = true; displayZoomControls = false; allowFileAccess = false; allowContentAccess = false
+      useWideViewPort = true; loadWithOverviewMode = true; builtInZoomControls = true; setGeolocationEnabled(false); displayZoomControls = false; allowFileAccess = false; allowContentAccess = false
       userAgentString = userAgentString.replace("; wv", "").replace(Regex("Version/\\S+ "), "") }
     agent = settings.userAgentString
     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
@@ -238,6 +238,8 @@ class Web(private val app: Main) {
     if (layer != null) done?.onCustomViewHidden() ?: Unit else if (w.canGoBack()) w.goBack() else close()
     return true
   }
+  /** Usuwa ciasteczka, pamięć stron i loginy zapisane w przeglądarce. */
+  fun forget() { CookieManager.getInstance().removeAllCookies(null); CookieManager.getInstance().flush(); WebStorage.getInstance().deleteAllData(); WebView(app).run { clearCache(true); destroy() } }
   fun close() {
     val w = web ?: return
     web = null; layer?.let { view.removeView(it) }; layer = null; view.removeCallbacks(poll); fade(view, false, 60)
@@ -291,7 +293,11 @@ class Web(private val app: Main) {
       film.options.forEach { c ->
         val size = film.size(c)
         row(if (c.ext == "m4a") R.drawable.i_volume else R.drawable.i_download, c.label, if (size > 0) "ok. ${Library.size(size)}" else if (film.duration > 0) Player.clock(film.duration) else null) {
-          it.close(); app.load(Job(input.text.toString().trim().ifEmpty { film.name }, c, film.duration))
+          it.close(); val job = Job(input.text.toString().trim().ifEmpty { film.name }, c, film.duration, film.page); val better = film.options.maxOf { x -> x.height }
+          if (!film.weak(c)) app.load(job) else app.sheet("Słaba jakość") {
+            note((if (c.height in 1..479) "Ten film ma tylko ${c.height}p, więc na dużym ekranie będzie nieostry." else "Ten film jest mocno skompresowany, więc obraz może być rozmyty.") + if (better > c.height) " Dostępna jest też wersja ${better}p." else " Lepszej wersji nie znalazłem.")
+            button("Pobierz mimo to") { app.load(job) }
+          }
         }
       }
     }

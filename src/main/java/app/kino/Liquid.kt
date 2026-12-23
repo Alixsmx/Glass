@@ -16,10 +16,13 @@ import kotlin.math.abs
 import kotlin.math.exp
 
 /** Szklana powierzchnia w bieżącym motywie: w AMOLED czarna z cienkim refleksem. */
-fun Context.glass(source: GlassSource, corner: Float, child: View? = null) = GlassView(this).apply {
-  setShape(dpf(corner), true); setTint(if (look == AMOLED) 0xF0000000.toInt() else 0x4D101015); if (look == AMOLED) setSeeThrough()
+fun Context.glass(source: GlassSource, corner: Float, child: View? = null, day: Boolean = light) = GlassView(this).apply {
+  setShape(dpf(corner), true); setTint(if (look == AMOLED) 0xF0000000.toInt() else if (day) 0x73FFFFFF else 0x4D101015); if (look == AMOLED) setSeeThrough()
   child?.let { addView(it) }; setSource(source)
 }
+
+/** Szkło na obrazie z filmu, zawsze ciemne. */
+fun Context.filmGlass(source: GlassSource, corner: Float, child: View? = null) = glass(source, corner, child, false)
 
 /** Zanikanie zawartości u góry i u dołu; tło pod spodem zostaje widoczne. */
 class FadeFrame(context: Context) : FrameLayout(context) {
@@ -104,7 +107,7 @@ class NavBar(context: Context, private val items: List<Pair<String, Int>>, priva
   }
   override fun onDraw(c: Canvas) {
     val h = height.toFloat(); val r = (h - 2 * pad) / 2; val rest = if (lens?.works == true) 1 - grow else 1f
-    fill.color = alpha(if (look == COLOR) accent else Color.WHITE, (if (look == COLOR) 0.9f else 0.17f) * rest)
+    fill.color = alpha(if (look == COLOR) accent else if (light) Color.BLACK else Color.WHITE, (if (look == COLOR) 0.9f else if (light) 0.1f else 0.17f) * rest)
     c.drawRoundRect(x - cell / 2, pad.toFloat(), x + cell / 2, h - pad, r, r, fill)
     val s = context.dp(23); val top = (h - s - context.dp(17)) / 2
     items.forEachIndexed { i, item ->
@@ -176,9 +179,9 @@ class Pane(private val view: View, private val page: Bitmap?, private val corner
   override fun draw(c: Canvas) {
     val b = RectF(bounds)
     if (shader != null && page != null) { view.getLocationOnScreen(at); m.setScale(10f, 10f); m.postTranslate(-at[0].toFloat(), -at[1].toFloat()); shader.setLocalMatrix(m); paint.shader = shader; paint.color = Color.WHITE; c.drawRoundRect(b, corner, corner, paint); paint.shader = null }
-    paint.color = if (look == AMOLED) Color.BLACK else if (page != null) 0x9E141419.toInt() else 0xFA17171C.toInt(); c.drawRoundRect(b, corner, corner, paint)
+    paint.color = if (look == AMOLED) Color.BLACK else if (light) (if (page != null) 0xC7F6F6F9.toInt() else 0xFAF4F4F7.toInt()) else if (page != null) 0x9E141419.toInt() else 0xFA17171C.toInt(); c.drawRoundRect(b, corner, corner, paint)
     if (look != AMOLED) { paint.color = Color.WHITE; paint.shader = LinearGradient(0f, 0f, 0f, 90 * d, 0x1CFFFFFF, 0, Shader.TileMode.CLAMP); c.drawRoundRect(b, corner, corner, paint); paint.shader = null }
-    rim.bounds = bounds; rim.draw(c); paint.style = Paint.Style.STROKE; paint.strokeWidth = d; paint.color = 0x1FFFFFFF; b.inset(d / 2, d / 2); c.drawRoundRect(b, corner, corner, paint); paint.style = Paint.Style.FILL
+    rim.bounds = bounds; rim.draw(c); paint.style = Paint.Style.STROKE; paint.strokeWidth = d; paint.color = if (light) 0x1F000000 else 0x1FFFFFFF; b.inset(d / 2, d / 2); c.drawRoundRect(b, corner, corner, paint); paint.style = Paint.Style.FILL
   }
   override fun getOutline(o: Outline) = o.setRoundRect(bounds, corner)
   override fun setAlpha(a: Int) {}
@@ -210,8 +213,8 @@ class Ring(context: Context) : View(context) {
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }; private val icon = context.getDrawable(R.drawable.i_download)!!.mutate()
   init { press(this) }
   override fun onDraw(c: Canvas) {
-    val m = context.dpf(6f); paint.strokeWidth = context.dpf(2.5f); val r = RectF(m, m, width - m, height - m); paint.color = 0x2EFFFFFF; c.drawOval(r, paint)
+    val m = context.dpf(6f); paint.strokeWidth = context.dpf(2.5f); val r = RectF(m, m, width - m, height - m); paint.color = alpha(TEXT, 0.18f); c.drawOval(r, paint)
     paint.color = accent; c.drawArc(r, -90f, 3.6f * percent.coerceAtLeast(2), false, paint)
-    val s = context.dp(18); icon.setBounds((width - s) / 2, (height - s) / 2, (width + s) / 2, (height + s) / 2); icon.draw(c)
+    val s = context.dp(18); icon.setTint(TEXT); icon.setBounds((width - s) / 2, (height - s) / 2, (width + s) / 2, (height + s) / 2); icon.draw(c)
   }
 }

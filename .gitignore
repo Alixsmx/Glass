@@ -1,0 +1,10 @@
+build/
+.gradle/
+.idea/
+local.properties
+*.apk
+*.p12
+*.jks
+SIGN_KEY*
+.env
+.env.*

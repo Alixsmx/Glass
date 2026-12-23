@@ -1,5 +1,19 @@
 # Zmiany
 
+## 4.0
+- Dźwięk w tle i sterowanie z powiadomienia oraz ekranu blokady
+- Podgląd klatki przy przesuwaniu paska filmu
+- Wycinanie fragmentu filmu i zapis jako wideo lub GIF
+- Prędkość, kadr, jasność i głośność zapamiętywane osobno dla każdego filmu
+- Na playliście następny film włącza się sam
+- Przerwane pobieranie rusza od miejsca, w którym stanęło, a kolejność w kolejce można zmieniać
+- Historia pobrań i ostrzeżenie przed słabą jakością
+- Jasny motyw
+- Zmiana nazwy pliku, sortowanie po długości i od najstarszych, wolne miejsce w nagłówku
+- Szukanie duplikatów i pustych plików oraz podsumowanie przed usunięciem wielu plików
+- Statystyki oglądania, które zostają tylko w telefonie
+- Bezpieczeństwo: aplikacja bez trybu debugowania, dane poza kopią w chmurze i czyszczenie danych przeglądarki
+
 ## 3.1
 - Nowa nazwa FH odtwarzacz, nowa ikona i animowane logo przy starcie (Android 12 i nowsze)
 - Aktualizacje w aplikacji: widać, co się zmieniło i ile waży nowa wersja
