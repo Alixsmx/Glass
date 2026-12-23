@@ -107,3 +107,10 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## Kino Glass 2.0
+
+- **EasyList, EasyPrivacy** (`assets/filters.txt`), © The EasyList authors, https://easylist.to, GPL-3.0 / CC BY-SA 3.0. Bundled; comments removed.
+- **Oficjalne Polskie Filtry**, © Certyficate IT, CC BY-NC-SA 4.0, https://github.com/MajkiIT/polish-ads-filter. Downloaded by the app, not bundled.
+- **uBlock Origin uAssets**, © Raymond Hill and contributors, GPL-3.0, https://github.com/uBlockOrigin/uAssets. Downloaded by the app, not bundled.
+- **Bricolage Grotesque, Figtree** (`assets/title.ttf`, `assets/body.ttf`), SIL Open Font License 1.1, see `assets/OFL.txt`.

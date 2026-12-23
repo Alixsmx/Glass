@@ -1,20 +1,14 @@
 package app.kino
 
-import android.app.AlertDialog
-import android.app.Dialog
+import android.annotation.SuppressLint
 import android.graphics.Color
-import android.view.Gravity
-import android.view.KeyEvent
-import android.view.View
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
-import android.content.ContentValues
-import android.media.*
-import android.provider.MediaStore
+import android.view.*
 import android.webkit.*
-import android.widget.FrameLayout
-import android.widget.Toast
+import android.widget.*
+import androidx.media3.common.util.UnstableApi
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.schabi.newpipe.extractor.MediaFormat as Format
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -24,34 +18,51 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 private const val AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+private val MEDIA = Regex("\\.(mp4|m4v|webm|mkv|mov|m3u8)([?/]|$)|m3u8", RegexOption.IGNORE_CASE)
 
-private class Choice(val label: String, val url: String, val audio: String? = null, val ext: String = "mp4", val referer: String? = null)
+private const val SCAN = """(function(){var a=[];document.querySelectorAll('video,video source').forEach(function(v){a.push(v.currentSrc||v.src||'')});performance.getEntriesByType('resource').forEach(function(e){if(/\.(mp4|webm|mkv)([?\/]|$)|m3u8/i.test(e.name))a.push(e.name)});return a})()"""
+private const val TITLE = """(function(){var m=document.querySelector('meta[property="og:title"]');return (m&&m.content)||document.title||''})()"""
 
-private val MEDIA = Regex("\\.(mp4|m4v|webm|mkv|mov|m3u8|mpd)(\\?|$)", RegexOption.IGNORE_CASE)
-
-private fun choice(url: String, number: Int, referer: String?): Choice {
-  val file = url.substringBefore('?').substringAfterLast('/')
-  val ext = file.substringAfterLast('.', "mp4").lowercase()
-  return Choice("$number. ${ext.uppercase()} – ${file.takeLast(40)}", url, ext = ext, referer = referer)
+/** Listy filtrów: wbudowana kopia działa od razu, a świeże pobierają się w tle co 3 dni. */
+class Shield(private val app: Main) {
+  @Volatile private var engine = AdBlock(); private val ready = CountDownLatch(1)
+  private val dir = File(app.filesDir, "filters")
+  private val lists = listOf("easylist" to "https://easylist.to/easylist/easylist.txt", "easyprivacy" to "https://easylist.to/easylist/easyprivacy.txt",
+    "polskie" to "https://raw.githubusercontent.com/MajkiIT/polish-ads-filter/master/polish-adblock-filters/adblock.txt",
+    "ublock" to "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+    "okienka" to "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-others.txt")
+  init { thread(priority = Thread.MIN_PRIORITY + 2) { runCatching { build() }; ready.countDown(); runCatching { if (update()) build() } } }
+  private fun build() {
+    val fresh = AdBlock(); val have = lists.map { File(dir, it.first) }
+    if (!have[0].exists() || !have[1].exists()) app.assets.open("filters.txt").bufferedReader().use { fresh.read(it) }
+    have.filter { it.exists() }.forEach { f -> f.bufferedReader().use { fresh.read(it) } }
+    engine = fresh
+  }
+  private fun update(): Boolean {
+    dir.mkdirs(); var any = false
+    lists.forEach { (name, url) ->
+      val to = File(dir, name); if (System.currentTimeMillis() - to.lastModified() < 3 * 86_400_000L) return@forEach
+      runCatching {
+        val c = URL(url).openConnection() as HttpURLConnection; c.connectTimeout = 15000; c.readTimeout = 30000
+        check(c.responseCode == 200); val temp = File(dir, "$name.tmp"); c.inputStream.use { i -> temp.outputStream().use { i.copyTo(it) } }
+        // Strona błędu zamiast listy nie może wyłączyć blokady.
+        check(temp.length() > 5000 && temp.bufferedReader().useLines { l -> l.take(2000).count { "##" in it || it.startsWith("||") || '$' in it } > 5 })
+        any = temp.renameTo(to) || any
+      }
+    }
+    return any
+  }
+  private fun wait() = apply { ready.await(4, TimeUnit.SECONDS) }
+  fun blocks(url: String, page: String, type: Int) = wait().engine.blocks(url, page, type)
+  /** Dla głównego wątku: nigdy nie czeka. */
+  fun quick(url: String, page: String, type: Int) = engine.blocks(url, page, type)
+  fun hide(host: String, top: Boolean) = wait().engine.hide(host, top)
 }
-
-private val ADS = listOf("doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com", "adservice.google.com",
-  "amazon-adsystem.com", "adnxs.com", "taboola.com", "outbrain.com", "popads.net", "popcash.net", "propellerads.com", "onclickads.net",
-  "exoclick.com", "exosrv.com", "juicyads.com", "adsterra.com", "hilltopads.net", "mgid.com", "criteo.com", "criteo.net", "pubmatic.com",
-  "rubiconproject.com", "openx.net", "scorecardresearch.com", "adform.net", "smartadserver.com", "trafficjunky.net", "monetag.com",
-  "highperformanceformat.com", "imasdk.googleapis.com")
-
-private fun isAd(url: String): Boolean {
-  val host = android.net.Uri.parse(url).host ?: return false
-  return ADS.any { host == it || host.endsWith(".$it") }
-}
-
-private const val SCAN = """(function(){var a=[];document.querySelectorAll('video,video source').forEach(function(v){a.push(v.currentSrc||v.src||'')});performance.getEntriesByType('resource').forEach(function(e){if(/\.(mp4|m3u8|webm|mpd)(\?|$)/i.test(e.name))a.push(e.name)});return a})()"""
-private const val HIDE = """(function(){if(window.kg)return;window.kg=1;var s=document.createElement('style');s.textContent='.adsbygoogle,ins.adsbygoogle,[id^="google_ads"],[id^="div-gpt-ad"],iframe[src*="doubleclick"],.ad-banner,.ad-container,.advertisement{display:none!important}';document.documentElement.appendChild(s)})()"""
 
 private object Http : Downloader() {
   override fun execute(request: Request): Response {
@@ -66,34 +77,223 @@ private object Http : Downloader() {
   }
 }
 
+@UnstableApi
 class Web(private val app: Main) {
   init { NewPipe.init(Http) }
+  private val shield = Shield(app); private val script = app.assets.open("shield.js").bufferedReader().use { it.readText() }
+  private var web: WebView? = null; private val found = LinkedHashMap<String, Map<String, String>>(); private var layer: View? = null; private var done: WebChromeClient.CustomViewCallback? = null
+  @Volatile private var host = ""; @Volatile private var on = true; @Volatile private var blocked = 0; @Volatile private var agent = AGENT
+  val fullscreen get() = layer != null
 
-  private fun toast(s: String) = app.runOnUiThread { Toast.makeText(app, s, Toast.LENGTH_LONG).show() }
+  private val address = app.label("", 14f, TEXT, 1).apply { gravity = Gravity.CENTER; background = round(SURFACE, app.dpf(14f)); setPadding(app.dp(14), 0, app.dp(14), 0); press(this); setOnClickListener { ask() } }
+  private val line = View(app).apply { pivotX = 0f; scaleX = 0f }
+  private val holder = FrameLayout(app); private val head = FrameLayout(app)
+  private val guard = app.icon(R.drawable.i_shield, "Blokada reklam", 12) { guardSheet() }
+  private val count = app.label("", 10.5f, INK, 1).apply { gravity = Gravity.CENTER; visibility = View.GONE; minWidth = app.dp(16); setPadding(app.dp(4), 0, app.dp(4), 0) }
+  private val play = app.icon(R.drawable.i_play, "Odtwórz w Kino", 12) { use(false) }; private val save = app.icon(R.drawable.i_download, "Pobierz", 12) { use(true) }
+  private val bar = LinearLayout(app)
+  private val column = LinearLayout(app)
+  val view = FrameLayout(app)
+
+  init {
+    head.addView(address, box(-1, app.dp(40), Gravity.CENTER_VERTICAL, app.dp(12), 0, app.dp(12))); head.addView(line, box(-1, app.dp(2), Gravity.BOTTOM))
+    bar.gravity = Gravity.CENTER
+    listOf(app.icon(R.drawable.i_back, "Wstecz", 12) { if (web?.canGoBack() == true) web?.goBack() else close() }, app.icon(R.drawable.i_reload, "Odśwież", 12) { web?.reload() },
+      FrameLayout(app).apply { addView(guard, box(-1, -1)); addView(count, box(-2, app.dp(16), Gravity.TOP or Gravity.CENTER_HORIZONTAL, app.dp(22), app.dp(5))) },
+      play, save, app.icon(R.drawable.i_close, "Zamknij", 12) { close() }).forEach { bar.addView(it, LinearLayout.LayoutParams(0, app.dp(48), 1f)) }
+    column.apply { orientation = LinearLayout.VERTICAL; addView(head, -1, app.dp(52)); addView(holder, LinearLayout.LayoutParams(-1, 0, 1f)); addView(bar, -1, -2) }
+    view.apply { setBackgroundColor(BG); isClickable = true; visibility = View.GONE; addView(column, -1, -1) }
+  }
+  fun insets(l: Int, t: Int, r: Int, b: Int) { column.setPadding(l, t, r, b) }
+  private fun toast(s: String, stay: Boolean = false) = app.notice(s, stay)
+  private fun allowed(h: String) = h !in app.prefs.getStringSet("open", emptySet())!!
+  private fun media() = synchronized(found) { LinkedHashMap(found) }
+  /** Zapamiętuje adres razem z nagłówkami, z którymi prosiła o niego sama strona. */
+  private fun add(url: String, from: Map<String, String>? = null) {
+    if (!url.startsWith("http") || shield.quick(url, host, AdBlock.MEDIA)) return
+    val keep = from?.filterKeys { k -> listOf("Referer", "Origin", "Accept").any { it.equals(k, true) } }
+    synchronized(found) { if (keep != null || url !in found) { if (url !in found && found.size >= 60) found.remove(found.keys.first()); found[url] = (keep ?: (web0?.let { mapOf("Referer" to it) } ?: emptyMap())) + ("User-Agent" to agent) } }
+  }
+  @Volatile private var web0: String? = null
+  /** Nowa strona: osobne liczniki i lista filmów. */
+  private fun enter(url: String) { val h = AdBlock.host(url); if (h != host) { host = h; on = allowed(AdBlock.base(h)) } }
+
+  private fun state() {
+    val n = media().size; play.alpha = if (n > 0) 1f else 0.35f; save.alpha = play.alpha; play.setColorFilter(if (n > 0) accent else TEXT)
+    guard.setImageResource(if (on) R.drawable.i_shield else R.drawable.i_shield_off); guard.setColorFilter(if (on) TEXT else MUTED)
+    count.visibility = if (on && blocked > 0) View.VISIBLE else View.GONE; count.text = if (blocked > 999) "999+" else "$blocked"; count.background = round(accent, app.dpf(8f)); line.setBackgroundColor(accent)
+  }
+  private val poll = object : Runnable { override fun run() {
+    val w = web ?: return
+    w.evaluateJavascript(SCAN) { r -> runCatching { val a = JSONArray(r); for (n in 0 until a.length()) add(a.optString(n)) } }
+    state(); view.postDelayed(this, 1000)
+  } }
+  private fun guardSheet() = app.sheet("Blokada reklam") {
+    val site = AdBlock.base(host)
+    note(if (on) "Zablokowano na tej stronie: $blocked" else "Reklamy na tej stronie są dozwolone")
+    row(R.drawable.i_shield, site.ifEmpty { "Ta strona" }, toggle = on) {
+      on = !on; val set = app.prefs.getStringSet("open", emptySet())!!; app.prefs.edit().putStringSet("open", if (on) set - site else set + site).apply(); state(); web?.reload(); on
+    }
+  }
+  private fun ask() = app.sheet("Adres lub wyszukiwanie") {
+    val input = field("Wpisz adres albo frazę", web?.url ?: ""); input.setSelectAllOnFocus(true)
+    button("Otwórz") { val q = input.text.toString().trim()
+      if (q.isNotEmpty()) web?.loadUrl(if ("://" in q) q else if ('.' in q && ' ' !in q) "https://$q" else "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(q, "utf-8")) }
+  }
+
+  private fun type(r: WebResourceRequest): Int {
+    fun h(n: String) = r.requestHeaders.entries.firstOrNull { it.key.equals(n, true) }?.value ?: ""
+    val accept = h("Accept"); val ext = r.url.lastPathSegment?.substringAfterLast('.', "")?.lowercase()
+    return when {
+      h("Sec-Fetch-Dest") == "iframe" || accept.startsWith("text/html") -> AdBlock.FRAME
+      accept.startsWith("text/css") -> AdBlock.STYLE
+      accept.startsWith("image/") -> AdBlock.IMAGE
+      h("X-Requested-With") == "XMLHttpRequest" -> AdBlock.XHR
+      ext == "js" -> AdBlock.SCRIPT; ext in listOf("png", "jpg", "jpeg", "gif", "webp", "svg", "avif") -> AdBlock.IMAGE
+      ext in listOf("woff", "woff2", "ttf", "otf") -> AdBlock.FONT; ext in listOf("mp4", "webm", "ts", "m4s") -> AdBlock.MEDIA; ext == "m3u8" || ext == "json" -> AdBlock.XHR
+      else -> AdBlock.ANY
+    }
+  }
+  private fun nothing(type: Int): WebResourceResponse {
+    val (mime, body) = when (type) { AdBlock.FRAME -> "text/html" to "<script>parent.postMessage('kino-blocked','*')</script>"; AdBlock.STYLE -> "text/css" to ""; AdBlock.SCRIPT -> "application/javascript" to ""; else -> "text/plain" to "" }
+    return WebResourceResponse(mime, "utf-8", 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), body.byteInputStream())
+  }
+  /** Wywoływane na wątku sieciowym WebView. */
+  private fun filter(r: WebResourceRequest): WebResourceResponse? {
+    val url = r.url.toString()
+    if (r.isForMainFrame) { enter(url); return null }
+    val kind = type(r)
+    if (on && url.startsWith("http") && shield.blocks(url, host, kind)) { blocked++; return nothing(kind) }
+    val path = url.substringBefore('?').lowercase()
+    val ranged = r.requestHeaders.keys.any { it.equals("Range", true) } && listOf(".ts", ".m4s", ".jpg", ".png", ".js", ".woff2").none { path.endsWith(it) }
+    if (MEDIA.containsMatchIn(url) || ranged) add(url, r.requestHeaders)
+    return null
+  }
+  /** Przekierowanie na inną domenę bez dotknięcia ekranu to prawie zawsze reklama. */
+  private fun hijack(url: String, gesture: Boolean, redirect: Boolean): Boolean {
+    if (!on || host.isEmpty()) return false
+    val other = AdBlock.base(AdBlock.host(url)) != AdBlock.base(host)
+    return other && (shield.quick(url, host, AdBlock.POPUP) || shield.quick(url, host, AdBlock.FRAME) || (!gesture && !redirect))
+  }
+  @Suppress("unused") inner class Bridge {
+    @JavascriptInterface fun css(host: String, top: Boolean): String? = if (on) shield.hide(host, top) else null
+  }
+
+  @SuppressLint("SetJavaScriptEnabled")
+  private fun create() = WebView(app).apply {
+    setBackgroundColor(BG)
+    settings.apply { javaScriptEnabled = true; domStorageEnabled = true; setSupportMultipleWindows(true); javaScriptCanOpenWindowsAutomatically = false
+      useWideViewPort = true; loadWithOverviewMode = true; builtInZoomControls = true; displayZoomControls = false; allowFileAccess = false; allowContentAccess = false
+      userAgentString = userAgentString.replace("; wv", "").replace(Regex("Version/\\S+ "), "") }
+    agent = settings.userAgentString
+    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+    addJavascriptInterface(Bridge(), "kinoShield")
+    val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+    if (early) WebViewCompat.addDocumentStartJavaScript(this, script, setOf("*"))
+    runCatching { ServiceWorkerController.getInstance().setServiceWorkerClient(object : ServiceWorkerClient() { override fun shouldInterceptRequest(r: WebResourceRequest) = filter(r) }) }
+    webViewClient = object : WebViewClient() {
+      override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest) = filter(r)
+      override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+        val url = r.url.toString()
+        if (!url.startsWith("http")) return true
+        if (r.isForMainFrame && hijack(url, r.hasGesture(), r.isRedirect)) { blocked++; toast("Zablokowano przekierowanie"); return true }
+        return false
+      }
+      override fun onPageStarted(v: WebView, url: String, icon: android.graphics.Bitmap?) {
+        enter(url); web0 = url; blocked = 0; synchronized(found) { found.clear() }; address.text = AdBlock.host(url).removePrefix("www."); state(); if (!early) v.evaluateJavascript(script, null)
+      }
+      override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail): Boolean { close(); toast("Strona przestała działać"); return true }
+    }
+    webChromeClient = object : WebChromeClient() {
+      override fun onProgressChanged(v: WebView, p: Int) { line.animate().scaleX(p / 100f).setDuration(160).start(); fade(line, p < 100) }
+      override fun onCreateWindow(v: WebView, dialog: Boolean, gesture: Boolean, message: android.os.Message): Boolean {
+        val hit = v.hitTestResult; val link = hit.extra?.takeIf { hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE || hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE }
+        val probe = WebView(app); var used = false // sprawdza tylko adres nowego okna, niczego nie wczytuje
+        fun decide(url: String) {
+          if (used || url == "about:blank") return
+          used = true; v.post { probe.destroy() }
+          val same = AdBlock.base(AdBlock.host(url)) == AdBlock.base(host)
+          if (url.startsWith("http") && (!on || (!shield.quick(url, host, AdBlock.POPUP) && (same || (gesture && link != null && AdBlock.host(link) == AdBlock.host(url)))))) web?.loadUrl(url)
+          else { blocked++; toast("Zablokowano wyskakujące okno") }
+        }
+        probe.webViewClient = object : WebViewClient() {
+          override fun shouldOverrideUrlLoading(w: WebView, r: WebResourceRequest): Boolean { decide(r.url.toString()); return true }
+          override fun onPageStarted(w: WebView, url: String, icon: android.graphics.Bitmap?) { w.stopLoading(); decide(url) }
+        }
+        v.postDelayed({ if (!used) { used = true; probe.destroy() } }, 5000)
+        (message.obj as WebView.WebViewTransport).webView = probe; message.sendToTarget(); return true
+      }
+      override fun onShowCustomView(v: View, c: CustomViewCallback) { layer = v; done = c; v.setBackgroundColor(Color.BLACK); view.addView(v, -1, -1); app.bars() }
+      override fun onHideCustomView() { layer?.let { view.removeView(it) }; layer = null; done = null; app.bars() }
+    }
+  }
+
+  fun browse(page: String) {
+    if (web == null) web = create().also { holder.addView(it, -1, -1) }
+    if (view.visibility != View.VISIBLE) fade(view, true, 60)
+    synchronized(found) { found.clear() }; host = ""; enter(page); address.text = host.removePrefix("www."); web?.loadUrl(page); view.removeCallbacks(poll); view.post(poll)
+  }
+  fun back(): Boolean {
+    val w = web ?: return false
+    if (layer != null) done?.onCustomViewHidden() ?: Unit else if (w.canGoBack()) w.goBack() else close()
+    return true
+  }
+  fun close() {
+    val w = web ?: return
+    web = null; layer?.let { view.removeView(it) }; layer = null; view.removeCallbacks(poll); fade(view, false, 60)
+    holder.removeView(w); w.stopLoading(); w.destroy(); app.bars()
+  }
+  private fun use(download: Boolean) {
+    val w = web ?: return; val links = media()
+    if (links.isEmpty()) return toast("Najpierw włącz film na stronie")
+    toast("Sprawdzam film", true); w.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(v){v.pause()})", null)
+    val page = w.url ?: ""
+    w.evaluateJavascript(TITLE) { t ->
+      val name = runCatching { JSONArray("[$t]").getString(0) }.getOrNull()?.trim()?.ifEmpty { null } ?: "Film"
+      thread { val films = Probe.films(links, name, page); app.runOnUiThread { if (!app.isFinishing) { if (films.isEmpty()) toast("Nie znalazłem filmu. Włącz go na chwilę i spróbuj ponownie") else offer(films, download) } } }
+    }
+  }
 
   fun resolve(page: String, download: Boolean) {
-    toast("Sprawdzam link…")
+    toast("Szukam filmu", true)
     thread {
-      runCatching {
+      val films = runCatching {
         if (runCatching { NewPipe.getServiceByUrl(page) }.isFailure) {
           val urls = if (MEDIA.containsMatchIn(page)) listOf(page) else scan(page)
-          page.substringBefore('?').trimEnd('/').substringAfterLast('/').ifEmpty { "film" } to
-            urls.mapIndexed { n, u -> choice(u, n + 1, if (u == page) null else page) }
-        } else {
-          val info = StreamInfo.getInfo(page)
-          val sound = info.audioStreams.filter { it.isUrl && it.format == Format.M4A }.maxByOrNull { it.averageBitrate }?.content
-          val list = mutableListOf<Choice>()
-          if (sound != null) info.videoOnlyStreams.filter { it.isUrl && it.format == Format.MPEG_4 && it.codec?.startsWith("avc") == true }
-            .forEach { list += Choice(it.getResolution(), it.content, sound) }
-          info.videoStreams.filter { it.isUrl && it.format == Format.MPEG_4 }.forEach { list += Choice(it.getResolution(), it.content) }
-          val sorted = list.distinctBy { it.label }.sortedByDescending { it.label.substringBefore('p').toIntOrNull() ?: 0 }.toMutableList()
-          if (sound != null && download) sorted += Choice("Tylko dźwięk (M4A)", sound, ext = "m4a")
-          check(sorted.isNotEmpty()) { "Brak formatów do odtworzenia" }
-          info.name to sorted.toList()
+          Probe.films(urls.associateWith { if (it == page) mapOf("User-Agent" to AGENT) else mapOf("User-Agent" to AGENT, "Referer" to page) }, page.substringBefore('?').trimEnd('/').substringAfterLast('/').substringBeforeLast('.').ifEmpty { "Film" }, page)
+        } else listOf(service(page))
+      }.getOrDefault(emptyList())
+      app.runOnUiThread { if (!app.isFinishing) { if (films.isEmpty()) { toast("Otwieram stronę. Włącz na niej film"); browse(page) } else offer(films, download) } }
+    }
+  }
+  private fun service(page: String): Film {
+    val info = StreamInfo.getInfo(page); val agent = mapOf("User-Agent" to AGENT); fun h(s: String?) = s?.substringBefore('p')?.toIntOrNull() ?: 0
+    val sound = info.audioStreams.filter { it.isUrl && it.format == Format.M4A }.maxByOrNull { it.averageBitrate }
+    val list = ArrayList<Choice>()
+    if (sound != null) info.videoOnlyStreams.filter { it.isUrl && it.format == Format.MPEG_4 && it.codec?.startsWith("avc") == true }.forEach { list += Choice(it.content, h(it.getResolution()), sound.content, headers = agent, bitrate = it.bitrate.toLong()) }
+    info.videoStreams.filter { it.isUrl && it.format == Format.MPEG_4 }.forEach { list += Choice(it.content, h(it.getResolution()), headers = agent) }
+    val hls = info.hlsUrl?.takeIf { it.isNotEmpty() }?.let { Choice(it, hls = true, headers = agent) }
+    val options = list.distinctBy { it.height }.sortedByDescending { it.height } + listOfNotNull(sound?.let { Choice(it.content, headers = agent, ext = "m4a") })
+    check(options.isNotEmpty() || hls != null); val live = options.isEmpty()
+    return Film(info.name, page, info.duration * 1000, options.ifEmpty { listOf(hls!!) }, if (live) hls else null, live)
+  }
+
+  /** Jeden film: od razu odtwarza albo pokazuje jakość. Kilka różnych: najpierw wybór filmu. */
+  private fun offer(films: List<Film>, download: Boolean) {
+    app.quiet()
+    if (films.size == 1) return if (download) save(films[0]) else app.play(films[0])
+    app.sheet("Wybierz film") { films.forEach { f -> row(R.drawable.i_film, f.name, if (f.duration > 0) Player.clock(f.duration) else null) { it.close(); if (download) save(f) else app.play(f) } } }
+  }
+  fun save(film: Film) {
+    if (film.live) return toast("To transmisja na żywo, można pobrać ją dopiero po zakończeniu")
+    app.sheet("Pobierz film") {
+      val input = field("Nazwa filmu", film.name)
+      film.options.forEach { c ->
+        val size = film.size(c)
+        row(if (c.ext == "m4a") R.drawable.i_volume else R.drawable.i_download, c.label, if (size > 0) "ok. ${Library.size(size)}" else if (film.duration > 0) Player.clock(film.duration) else null) {
+          it.close(); app.load(Job(input.text.toString().trim().ifEmpty { film.name }, c, film.duration))
         }
-      }.onSuccess { (title, list) -> app.runOnUiThread {
-        if (!app.isFinishing) { if (list.isEmpty()) browse(page) else pick(page, title, list, download) }
-      } }.onFailure { app.runOnUiThread { if (!app.isFinishing) browse(page) }; toast("Otwieram stronę: ${it.message}") }
+      }
     }
   }
 
@@ -109,180 +309,8 @@ class Web(private val app: Main) {
     }
     val tags = Regex("""<(?:video|source)[^>]+src=["']([^"']+)""").findAll(html) +
       Regex("""og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)""").findAll(html) +
-      Regex("""["']((?:https?:)?//[^"'\s<>]+?\.(?:mp4|m3u8|webm|mpd)(?:\?[^"'\s<>]*)?)["']""").findAll(html)
+      Regex("""["']((?:https?:)?//[^"'\s<>]+?\.(?:mp4|m3u8|webm)(?:\?[^"'\s<>]*)?)["']""").findAll(html)
     return tags.mapNotNull { runCatching { URL(c.url, it.groupValues[1]).toString() }.getOrNull() }
       .filter { it.startsWith("http") && MEDIA.containsMatchIn(it) }.distinct().take(20).toList()
-  }
-
-  fun browse(page: String) {
-    val found = linkedSetOf<String>()
-    var block = true
-    var blocked = 0
-    val dp = app.resources.displayMetrics.density
-    val view = WebView(app)
-    view.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; setSupportMultipleWindows(true)
-      useWideViewPort = true; loadWithOverviewMode = true; builtInZoomControls = true; displayZoomControls = false }
-    CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-    fun add(url: String) { if (url.startsWith("http") && !isAd(url)) synchronized(found) { found.add(url) } }
-    view.webViewClient = object : WebViewClient() {
-      override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
-        val url = request.url.toString()
-        if (block && !request.isForMainFrame && isAd(url)) { blocked++; return WebResourceResponse("text/plain", "utf-8", "".byteInputStream()) }
-        val path = url.substringBefore('?').lowercase()
-        val ranged = request.requestHeaders.keys.any { it.equals("Range", true) } && listOf(".ts", ".m4s", ".jpg", ".png").none { path.endsWith(it) }
-        if (MEDIA.containsMatchIn(url) || ranged) add(url)
-        return null
-      }
-      override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
-        val url = request.url.toString()
-        return !url.startsWith("http") || (block && isAd(url))
-      }
-    }
-    val progress = ProgressBar(app, null, android.R.attr.progressBarStyleHorizontal)
-    view.webChromeClient = object : WebChromeClient() {
-      override fun onProgressChanged(v: WebView, p: Int) { progress.progress = p; progress.visibility = if (p == 100) View.INVISIBLE else View.VISIBLE }
-      override fun onCreateWindow(v: WebView, dialog: Boolean, gesture: Boolean, message: android.os.Message) = false
-    }
-    val dialog = Dialog(app, android.R.style.Theme_Material_NoActionBar)
-    fun button(label: String, click: (TextView) -> Unit) = TextView(app).apply {
-      text = label; textSize = 12f; gravity = Gravity.CENTER; setTextColor(Color.WHITE); setOnClickListener { click(this) }
-    }
-    val play = button("▶\nOdtwórz") { }
-    val save = button("⬇\nPobierz") { }
-    fun use(download: Boolean) {
-      val urls = synchronized(found) { found.toList() }.sortedBy { if (it.substringBefore('?').endsWith(".mp4")) 0 else 1 }
-      if (urls.isEmpty()) return toast("Najpierw włącz film na stronie")
-      val title = view.title ?: "film"; val current = view.url ?: page
-      dialog.dismiss(); pick(current, title, urls.mapIndexed { n, u -> choice(u, n + 1, current) }, download)
-    }
-    play.setOnClickListener { use(false) }; save.setOnClickListener { use(true) }
-    val buttons = LinearLayout(app).apply {
-      background = gradient(28 * dp, 0xFF2A2150.toInt(), 0xFF15151C.toInt(), 0xFF102E2C.toInt()).apply { setStroke(dp.toInt(), 0x40FFFFFF) }
-      listOf(button("◀\nWstecz") { if (view.canGoBack()) view.goBack() else dialog.dismiss() }, button("⟳\nOdśwież") { view.reload() },
-        button("🛡\nReklamy: stop") { block = !block; it.text = if (block) "🛡\nReklamy: stop" else "🛡\nWyłączony"; view.reload() },
-        play, save, button("✕\nZamknij") { dialog.dismiss() }).forEach { addView(it, LinearLayout.LayoutParams(0, -1, 1f)) }
-    }
-    val layout = LinearLayout(app).apply {
-      orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
-      addView(progress, -1, (4 * dp).toInt()); addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
-      addView(buttons, LinearLayout.LayoutParams(-1, (64 * dp).toInt()).apply { val m = (8 * dp).toInt(); setMargins(m, m, m, m) })
-    }
-    val poll = object : Runnable {
-      override fun run() {
-        view.evaluateJavascript(SCAN) { result ->
-          runCatching { val a = org.json.JSONArray(result); for (n in 0 until a.length()) add(a.optString(n)) }
-        }
-        if (block) view.evaluateJavascript(HIDE, null)
-        val count = synchronized(found) { found.size }
-        play.text = "▶\nOdtwórz ($count)"; save.text = "⬇\nPobierz ($count)"
-        view.postDelayed(this, 1000)
-      }
-    }
-    dialog.setContentView(layout)
-    dialog.setOnKeyListener { _, key, event ->
-      if (key == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && view.canGoBack()) { view.goBack(); true } else false
-    }
-    dialog.setOnDismissListener { view.removeCallbacks(poll); view.destroy() }
-    dialog.show()
-    layout.alpha = 0f; layout.translationY = 120 * dp; layout.animate().alpha(1f).translationY(0f).setDuration(300).start()
-    view.loadUrl(page); view.post(poll)
-  }
-
-  private fun pick(page: String, title: String, list: List<Choice>, download: Boolean) {
-    fun go(c: Choice) = if (download) download(title, c) else app.playLink(page, title, c.url, c.audio, c.referer)
-    if (list.size == 1) return go(list[0])
-    app.sheet(if (download) "Jakość pobierania" else "Jakość", list.map { it.label }) { i -> go(list[i]); null }
-  }
-
-  private fun download(title: String, c: Choice) {
-    if (c.url.substringBefore('?').let { it.endsWith(".m3u8") || it.endsWith(".mpd") }) return toast("Transmisji nie można pobrać")
-    var cancelled = false
-    val dialog = AlertDialog.Builder(app).setTitle("Pobieranie").setMessage("0%").setCancelable(false)
-      .setNegativeButton("Anuluj") { _, _ -> cancelled = true }.show()
-    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-    thread {
-      val temp = List(3) { File(app.cacheDir, "dl$it-${System.nanoTime()}") }
-      runCatching {
-        fun get(url: String, to: File, label: String) {
-          val cookie = CookieManager.getInstance().getCookie(url)
-          var pos = 0L; var total = -1L
-          to.outputStream().use { out ->
-            do {
-              val con = URL(url).openConnection() as HttpURLConnection
-              con.connectTimeout = 20000; con.readTimeout = 30000
-              con.setRequestProperty("User-Agent", AGENT)
-              c.referer?.let { con.setRequestProperty("Referer", it) }
-              cookie?.let { con.setRequestProperty("Cookie", it) }
-              con.setRequestProperty("Range", "bytes=$pos-${pos + 9_999_999}")
-              check(con.responseCode == 200 || con.responseCode == 206) { "Błąd serwera ${con.responseCode}" }
-              check(con.contentType?.startsWith("text/html") != true) { "To strona, a nie plik z filmem" }
-              val partial = con.responseCode == 206
-              total = if (partial) con.getHeaderField("Content-Range")?.substringAfter('/')?.toLongOrNull() ?: -1L else con.contentLengthLong
-              val before = pos
-              con.inputStream.use { input ->
-                val buffer = ByteArray(65536); var shown = -1
-                while (true) {
-                  check(!cancelled) { "Anulowano" }
-                  val n = input.read(buffer); if (n < 0) break
-                  out.write(buffer, 0, n); pos += n
-                  val percent = if (total > 0) (pos * 100 / total).toInt() else -1
-                  if (percent != shown) { shown = percent; app.runOnUiThread { dialog.setMessage("$label $percent%") } }
-                }
-              }
-              check(pos > before) { "Serwer przerwał pobieranie" }
-            } while (partial && pos < total)
-          }
-        }
-        get(c.url, temp[0], "Obraz")
-        val result = if (c.audio == null) temp[0] else {
-          get(c.audio, temp[1], "Dźwięk")
-          app.runOnUiThread { dialog.setMessage("Łączenie…") }
-          merge(temp[0], temp[1], temp[2]); temp[2]
-        }
-        save(result, title, c.ext)
-      }.onSuccess { toast("Zapisano na telefonie w folderze KinoGlass"); app.runOnUiThread { app.reload() } }
-        .onFailure { toast("Nie pobrano: ${it.message}") }
-      temp.forEach { it.delete() }
-      app.runOnUiThread { if (!app.isFinishing) dialog.dismiss() }
-    }
-  }
-
-  private fun merge(video: File, audio: File, out: File) {
-    val muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-    val parts = listOf(video, audio).map { file ->
-      val x = MediaExtractor().apply { setDataSource(file.path); selectTrack(0) }
-      x to muxer.addTrack(x.getTrackFormat(0))
-    }
-    muxer.start()
-    val buffer = ByteBuffer.allocate(8 shl 20)
-    val info = MediaCodec.BufferInfo()
-    parts.forEach { (x, track) ->
-      while (true) {
-        val size = x.readSampleData(buffer, 0); if (size < 0) break
-        val key = if (x.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        info.set(0, size, x.sampleTime, key)
-        muxer.writeSampleData(track, buffer, info); x.advance()
-      }
-      x.release()
-    }
-    muxer.stop(); muxer.release()
-  }
-
-  private fun save(file: File, title: String, ext: String) {
-    val audio = ext == "m4a"
-    val type = when (ext) { "m4a" -> "audio/mp4"; "webm" -> "video/webm"; "mkv" -> "video/x-matroska"; else -> "video/mp4" }
-    val name = title.substringBeforeLast(".$ext").replace(Regex("[\\\\/:*?\"<>|]"), "_").take(80)
-    val values = ContentValues().apply {
-      put("_display_name", "$name.${if (ext in listOf("m4a", "webm", "mkv")) ext else "mp4"}")
-      put("mime_type", type)
-      put("relative_path", if (audio) "Music/KinoGlass" else "Movies/KinoGlass")
-      put("is_pending", 1)
-    }
-    val base = if (audio) MediaStore.Audio.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-    val uri = app.contentResolver.insert(base, values)!!
-    runCatching {
-      app.contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
-      app.contentResolver.update(uri, ContentValues().apply { put("is_pending", 0) }, null, null)
-    }.onFailure { app.contentResolver.delete(uri, null, null) }.getOrThrow()
   }
 }

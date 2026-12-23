@@ -1,0 +1,419 @@
+package app.kino
+
+import android.animation.ValueAnimator
+import android.app.PictureInPictureParams
+import android.graphics.*
+import android.media.AudioManager
+import android.net.Uri
+import android.os.SystemClock
+import android.util.Rational
+import android.view.*
+import android.view.animation.OvershootInterpolator
+import android.widget.*
+import androidx.media3.common.*
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import kotlin.math.abs
+
+/** Odtwarzacz: pełny ekran, ruchome okienko i obraz w obrazie. */
+@UnstableApi
+class Player(private val app: Main) {
+  val exo: ExoPlayer = ExoPlayer.Builder(app).setAudioAttributes(AudioAttributes.DEFAULT, true).setHandleAudioBecomingNoisy(true).build()
+  var current: Video? = null; private set
+  var mini = false; private set
+  var speed = SPEEDS[app.opt("speed", 2)]
+  val full get() = current != null && !mini
+  private var queue = listOf<Video>(); private var chain = false
+  private var locked = false; private var shown = true; private var zoom = false
+  private var sleepAt = 0L; private var lastSave = 0L
+
+  private val video = app.layoutInflater.inflate(R.layout.video, null) as PlayerView
+  private val stage = GlassSource(app); private val ambient = Ambient(app); private var film: Film? = null; private var lit = 0L
+  private val chrome = FrameLayout(app); private val shade = View(app)
+  private val title = app.label("", 16f, TEXT, 1)
+  private val heart = app.icon(R.drawable.i_heart, "Ulubione") { current?.let { app.toggle(FAV, it) } }
+  private val top = LinearLayout(app); private val bottom = LinearLayout(app)
+  private val prev = app.icon(R.drawable.i_prev, "Poprzedni", 12) { step(-1) }
+  private val next = app.icon(R.drawable.i_next, "Następny", 12) { step(1) }
+  private val play = PlayButton(app).apply { setOnClickListener { playPause() } }
+  private val now = app.label("0:00", 12.5f, TEXT, 1); private val all = app.label("0:00", 12.5f, MUTED, 1)
+  private val rate = app.label("1×", 14f, TEXT, 1)
+  private val moon = app.icon(R.drawable.i_moon, "Wyłącznik czasowy") { sleepTimer() }
+  private val badge = app.label("", 14f, TEXT, 1)
+  private val miniPlay = PlayButton(app, false).apply { setOnClickListener { playPause() } }
+  private val miniBar = FrameLayout(app)
+  private val seek = Seek(app) { p, done ->
+    exo.setSeekParameters(if (done) SeekParameters.EXACT else SeekParameters.CLOSEST_SYNC); exo.seekTo(p); now.text = clock(p); wake()
+  }
+  private val line = object : View(app) {
+    val paint = Paint()
+    override fun onDraw(c: Canvas) { if (seek.max > 0) { paint.color = accent; c.drawRect(0f, 0f, width * (seek.value / seek.max.toFloat()), height.toFloat(), paint) } }
+  }
+  val view = FrameLayout(app)
+  private var corner = 0f; private var anim: ValueAnimator? = null
+  private var miniArea = 1f; private var miniLeft = false; private var miniY = 1f
+  private val hide = Runnable { if (exo.isPlaying && !seek.held) controls(false) }
+  private val hideBadge = Runnable { fade(badge, false) }
+
+  init {
+    view.setBackgroundColor(Color.BLACK); view.visibility = View.GONE; view.clipToOutline = true
+    view.outlineProvider = object : ViewOutlineProvider() { override fun getOutline(v: View, o: Outline) = o.setRoundRect(0, 0, v.width, v.height, corner) }
+    stage.setBackgroundColor(Color.BLACK); stage.addView(ambient, -1, -1); video.player = exo; stage.addView(video, -1, -1); view.addView(stage, -1, -1)
+
+    shade.setBackgroundColor(0x3D000000); chrome.addView(shade, -1, -1)
+    top.apply {
+      gravity = Gravity.CENTER_VERTICAL
+      addView(app.glass(stage, 23f, app.icon(R.drawable.i_down, "Zwiń do okienka") { minimize() }), app.dp(46), app.dp(46))
+      addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = app.dp(12); marginEnd = app.dp(12) })
+      addView(app.glass(stage, 23f, LinearLayout(app).apply { addView(heart, app.dp(46), app.dp(46)); addView(app.icon(R.drawable.i_more, "Więcej") { more() }, app.dp(46), app.dp(46)) }), -2, app.dp(46))
+    }
+    rate.gravity = Gravity.CENTER; rate.contentDescription = "Prędkość"; press(rate)
+    rate.setOnClickListener { app.sheet("Prędkość") { chips(SPEEDS.map { speedName(it) }, SPEEDS.indexOf(speed)) { speed = SPEEDS[it]; exo.setPlaybackSpeed(speed); rate.text = speedName(speed) } } }
+    val tools = LinearLayout(app).apply {
+      listOf(rate, app.icon(R.drawable.i_fit, "Kadr", 12) { crop(!zoom) }, app.icon(R.drawable.i_lock, "Zablokuj ekran", 12) { locked = true; controls(false); app.notice("Zablokowano. Przytrzymaj ekran, aby odblokować") },
+        moon, app.icon(R.drawable.i_pip, "Obraz w obrazie", 12) { pip() }, app.icon(R.drawable.i_rotate, "Obróć", 12) {
+          app.requestedOrientation = if (app.resources.configuration.orientation == 1) 6 else 1
+        }).forEach { addView(it, LinearLayout.LayoutParams(0, app.dp(46), 1f)) }
+    }
+    bottom.apply {
+      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+      addView(app.glass(stage, 28f, LinearLayout(app).apply {
+        orientation = LinearLayout.VERTICAL; setPadding(app.dp(6), app.dp(6), app.dp(6), app.dp(4))
+        addView(LinearLayout(app).apply {
+          gravity = Gravity.CENTER_VERTICAL
+          addView(now, app.dp(58), -2); addView(seek, LinearLayout.LayoutParams(0, app.dp(40), 1f)); addView(all, app.dp(58), -2)
+          now.gravity = Gravity.CENTER; all.gravity = Gravity.CENTER; all.setTextColor(0xCCFFFFFF.toInt())
+        }, -1, -2)
+        addView(tools, -1, -2)
+      }), LinearLayout.LayoutParams(-1, -2))
+    }
+    chrome.addView(top, box(-1, -2, Gravity.TOP)); chrome.addView(bottom, box(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+    chrome.addView(LinearLayout(app).apply {
+      gravity = Gravity.CENTER; addView(app.glass(stage, 27f, prev), app.dp(54), app.dp(54))
+      addView(if (look == COLOR) play else app.glass(stage, 39f, play.apply { layoutParams = FrameLayout.LayoutParams(-1, -1) }), LinearLayout.LayoutParams(app.dp(78), app.dp(78)).apply { marginStart = app.dp(24); marginEnd = app.dp(24) })
+      addView(app.glass(stage, 27f, next), app.dp(54), app.dp(54))
+    }, box(-2, -2, Gravity.CENTER))
+    view.addView(chrome, -1, -1)
+
+    badge.apply { background = round(0xB3000000.toInt(), app.dpf(18f)); setPadding(app.dp(14), app.dp(9), app.dp(14), app.dp(9)); compoundDrawablePadding = app.dp(8); visibility = View.GONE }
+    view.addView(badge, box(-2, -2, Gravity.CENTER_HORIZONTAL, 0, app.dp(96)))
+    miniBar.apply {
+      visibility = View.GONE
+      addView(View(app).apply { background = fadeOut(Color.BLACK, true, 0.6f) }, box(-1, app.dp(64), Gravity.TOP))
+      addView(miniPlay, box(app.dp(40), app.dp(40), Gravity.TOP or Gravity.START, app.dp(2), app.dp(2)))
+      addView(app.icon(R.drawable.i_close, "Zamknij") { close() }, box(app.dp(40), app.dp(40), Gravity.TOP or Gravity.END, 0, app.dp(2), app.dp(2)))
+      addView(line, box(-1, app.dp(3), Gravity.BOTTOM))
+    }
+    view.addView(miniBar, -1, -1); gestures()
+
+    exo.addListener(object : androidx.media3.common.Player.Listener {
+      override fun onPlaybackStateChanged(state: Int) {
+        play.busy = state == ExoPlayer.STATE_BUFFERING; miniPlay.busy = play.busy
+        if (state == ExoPlayer.STATE_ENDED) { savePosition(); if (chain || app.opt("next") == 1) step(1) else if (full) controls(true) }
+      }
+      override fun onIsPlayingChanged(on: Boolean) { play.set(on); miniPlay.set(on); view.keepScreenOn = on; wake() }
+      override fun onVideoSizeChanged(size: VideoSize) { if (mini) settle(true) }
+      override fun onPlayerError(error: PlaybackException) {
+        app.notice(if (error.errorCode in 2000..2999) (if ((current?.size ?: 0) < 0) "Brak połączenia z tym filmem" else "Nie można otworzyć tego pliku") else "Tego formatu nie da się odtworzyć")
+      }
+    })
+    tick()
+  }
+
+  // ---- otwieranie ----
+  fun open(v: Video, list: List<Video> = queue, play: Boolean = false) {
+    savePosition(); film = null; current = v; queue = list; chain = play
+    exo.setMediaItem(MediaItem.fromUri(v.uri)); start(v)
+  }
+  fun open(f: Film, c: Choice? = f.best, at: Long = -1) {
+    if (c == null) return
+    savePosition(); film = f; val v = Video(Uri.parse(f.page), f.name, -1); current = v; queue = emptyList(); chain = false
+    fun source(url: String): androidx.media3.exoplayer.source.MediaSource {
+      val headers = HashMap(c.headers); android.webkit.CookieManager.getInstance().getCookie(url)?.let { headers["Cookie"] = it }
+      val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true).setDefaultRequestProperties(headers); c.headers["User-Agent"]?.let { http.setUserAgent(it) }
+      return DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http)).createMediaSource(MediaItem.Builder().setUri(url).setMimeType(if (c.hls) MimeTypes.APPLICATION_M3U8 else null).build())
+    }
+    exo.setMediaSource(if (c.audio == null) source(c.url) else MergingMediaSource(source(c.url), source(c.audio))); picked = c
+    start(v, at)
+  }
+  private var picked: Choice? = null
+  private fun start(v: Video, at: Long = -1) {
+    ambient.clear(); exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverrides().build()
+    if (at >= 0) exo.seekTo(at) else if (app.opt("resume", 1) == 1) exo.seekTo(app.prefs.getLong("p:${v.uri}", 0))
+    if (v.size >= 0) app.prefs.edit().putString("last", v.uri.toString()).apply()
+    exo.repeatMode = if (app.opt("loop") == 1) ExoPlayer.REPEAT_MODE_ONE else ExoPlayer.REPEAT_MODE_OFF
+    exo.setPlaybackSpeed(speed); exo.prepare(); exo.play()
+    title.text = v.title; rate.text = speedName(speed); locked = false; crop(false, false)
+    val i = queue.indexOf(v); prev.alpha = if (i > 0) 1f else 0.3f; next.alpha = if (i >= 0 && i < queue.size - 1) 1f else 0.3f
+    refresh()
+    val fresh = view.visibility != View.VISIBLE || view.alpha < 1f; val wasMini = mini
+    view.animate().cancel(); view.visibility = View.VISIBLE; mini = false; miniBar.visibility = View.GONE
+    if (fresh) {
+      fill(); view.alpha = 0f; view.translationY = app.dp(90).toFloat()
+      view.animate().alpha(1f).translationY(0f).setInterpolator(EASE).setDuration(320).start()
+    } else if (wasMini) expand()
+    controls(true)
+  }
+  private fun step(n: Int) {
+    val i = queue.indexOf(current); if (i < 0) return
+    queue.getOrNull(i + n)?.let { val small = mini; open(it, queue, chain); if (small) minimize(false) }
+  }
+  private fun playPause() {
+    if (exo.isPlaying) exo.pause() else {
+      if (exo.playbackState == ExoPlayer.STATE_ENDED) exo.seekTo(0)
+      if (exo.playbackState == ExoPlayer.STATE_IDLE) exo.prepare()
+      exo.play()
+    }
+  }
+  fun refresh() {
+    val on = current?.let { it.uri.toString() in app.items(FAV) } == true
+    heart.setImageResource(if (on) R.drawable.i_heart_on else R.drawable.i_heart); heart.setColorFilter(if (on) accent else TEXT)
+    moon.setColorFilter(if (sleepAt > 0) accent else TEXT); play.invalidate(); seek.invalidate()
+  }
+  fun bounce() = heart.animate().scaleX(1.35f).scaleY(1.35f).setDuration(120).withEndAction {
+    heart.animate().scaleX(1f).scaleY(1f).setInterpolator(OvershootInterpolator(3f)).setDuration(220).start() }.start()
+  fun savePosition() {
+    val v = current ?: return; val d = exo.duration
+    if (d <= 0) return // nieznany czas: nie kasuj zapamiętanego miejsca
+    app.prefs.edit().putLong("p:${v.uri}", if (d - exo.currentPosition < 5000) 0 else exo.currentPosition).apply()
+  }
+  private var released = false
+  private fun tick() {
+    if (released) return
+    if (current != null) {
+      val t = System.currentTimeMillis()
+      seek.show(exo.currentPosition, exo.duration.coerceAtLeast(0), exo.bufferedPosition)
+      if (!seek.held) now.text = clock(exo.currentPosition)
+      all.text = clock(exo.duration.coerceAtLeast(0)); if (mini) line.invalidate()
+      if (exo.isPlaying && t - lastSave > 5000) { lastSave = t; savePosition() }
+      val light = full && exo.isPlaying && look != AMOLED && !zoom && !app.isInPictureInPictureMode && app.resources.configuration.orientation == 1
+      if (light && SystemClock.uptimeMillis() - lit > 1000) { lit = SystemClock.uptimeMillis(); (video.videoSurfaceView as? TextureView)?.let { ambient.feed(it) } }
+      if (sleepAt in 1..t) { sleepAt = 0; exo.pause(); refresh(); app.notice("Wyłącznik czasowy zatrzymał film") }
+    }
+    view.postDelayed(::tick, 250)
+  }
+
+  // ---- wygląd ----
+  private fun wake() { view.removeCallbacks(hide); view.postDelayed(hide, 3200) }
+  fun controls(on: Boolean) {
+    shown = on && !locked; fade(chrome, shown && !mini && !app.isInPictureInPictureMode); app.bars(); if (shown) wake()
+  }
+  /** Czy schować paski systemowe. */
+  val immersive get() = full && (!shown || app.resources.configuration.orientation == 2)
+  fun insets(l: Int, t: Int, r: Int, b: Int) {
+    val s = app.dp(12)
+    top.setPadding(l + s, t + app.dp(8), r + s, 0); bottom.setPadding(l + s, 0, r + s, b + app.dp(10))
+    bottom.layoutParams = (bottom.layoutParams as FrameLayout.LayoutParams).apply { width = minOf(root.width.takeIf { it > 0 } ?: Int.MAX_VALUE, app.dp(560)).let { if (root.width in 1..app.dp(560)) -1 else it.takeIf { w -> w < Int.MAX_VALUE } ?: -1 } }
+    if (mini) settle(false)
+  }
+  private fun crop(on: Boolean, tell: Boolean = true) {
+    zoom = on; video.resizeMode = if (on) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+    if (tell) flash(R.drawable.i_fit, if (on) "Wypełnij" else "Cały kadr")
+  }
+  private fun flash(icon: Int, text: String, side: Int = 0, stay: Boolean = false) {
+    badge.text = text
+    badge.setCompoundDrawables(app.getDrawable(icon)!!.apply { setBounds(0, 0, app.dp(18), app.dp(18)) }, null, null, null)
+    (badge.layoutParams as FrameLayout.LayoutParams).apply {
+      gravity = if (side == 0) Gravity.CENTER_HORIZONTAL else Gravity.CENTER_VERTICAL or if (side < 0) Gravity.LEFT else Gravity.RIGHT
+      setMargins(app.dp(40), if (side == 0) app.dp(96) else 0, app.dp(40), 0)
+    }
+    badge.requestLayout(); if (badge.visibility != View.VISIBLE || badge.alpha < 1f) fade(badge, true)
+    badge.removeCallbacks(hideBadge); if (!stay) badge.postDelayed(hideBadge, 700)
+  }
+
+  // ---- okienko ----
+  private val root get() = view.parent as? View ?: view
+  private fun fill() { anim?.cancel(); corner = 0f; view.elevation = 0f; view.translationX = 0f; view.translationY = 0f; size(-1, -1) }
+  private fun size(w: Int, h: Int) { view.layoutParams = view.layoutParams.apply { width = w; height = h }; view.invalidateOutline() }
+  private fun glide(x: Float, y: Float, w: Int, h: Int, r: Float, time: Long = 300, end: () -> Unit = {}) {
+    anim?.cancel(); view.animate().cancel(); view.alpha = 1f
+    val x0 = view.translationX; val y0 = view.translationY; val w0 = view.width.toFloat(); val h0 = view.height.toFloat(); val r0 = corner
+    var stopped = false
+    anim = ValueAnimator.ofFloat(0f, 1f).apply {
+      duration = time; interpolator = EASE
+      addUpdateListener { val t = it.animatedValue as Float
+        view.translationX = mix(x0, x, t); view.translationY = mix(y0, y, t); corner = mix(r0, r, t)
+        if (w0.toInt() != w || h0.toInt() != h) size(mix(w0, w.toFloat(), t).toInt(), mix(h0, h.toFloat(), t).toInt()) else view.invalidateOutline() }
+      addListener(object : android.animation.AnimatorListenerAdapter() {
+        override fun onAnimationCancel(a: android.animation.Animator) { stopped = true }
+        override fun onAnimationEnd(a: android.animation.Animator) { if (!stopped) end() }
+      })
+      start()
+    }
+  }
+  private fun miniSize(): Pair<Int, Int> {
+    val s = exo.videoSize; val ratio = (if (s.width > 0 && s.height > 0) s.width * s.pixelWidthHeightRatio / s.height else 16 / 9f).coerceIn(0.5f, 2.2f)
+    val side = minOf(root.width, root.height); var w = side * 0.56f * miniArea * if (ratio < 1) 0.62f else 1f
+    w = w.coerceIn(app.dp(120).toFloat(), side - app.dp(24).toFloat()); var h = w / ratio
+    val most = root.height * 0.6f; if (h > most) { h = most; w = h * ratio }
+    return w.toInt() to h.toInt()
+  }
+  /** Przyciąga okienko do bliższej krawędzi, zachowując wysokość, na której je zostawiono. */
+  private fun settle(animate: Boolean) {
+    val (w, h) = miniSize(); val m = app.dp(12); val i = app.edges
+    val low = i[1] + m; val high = (root.height - i[3] - app.dp(92) - h).coerceAtLeast(low)
+    val x = if (miniLeft) i[0] + m else root.width - i[2] - m - w; val y = mix(low.toFloat(), high.toFloat(), miniY)
+    if (animate) glide(x.toFloat(), y, w, h, app.dpf(16f))
+    else { anim?.cancel(); view.translationX = x.toFloat(); view.translationY = y; corner = app.dpf(16f); size(w, h) }
+  }
+  fun minimize(animate: Boolean = true) {
+    if (current == null) return
+    mini = true; locked = false; controls(false); view.elevation = app.dpf(14f); fade(miniBar, true); app.requestedOrientation = -1; settle(animate); app.refresh()
+  }
+  private fun expand() {
+    mini = false; view.elevation = 0f; fade(miniBar, false)
+    glide(0f, 0f, root.width, root.height, 0f) { fill() }; controls(true)
+  }
+  fun close() {
+    savePosition(); current = null; film = null; mini = false; locked = false; sleepAt = 0; exo.pause(); app.bars(); app.requestedOrientation = -1; app.refresh()
+    view.animate().alpha(0f).setInterpolator(EASE).setDuration(200).withEndAction { exo.stop(); exo.clearMediaItems(); view.visibility = View.GONE; miniBar.visibility = View.GONE; fill() }.start()
+  }
+
+  // ---- gesty ----
+  private fun gestures() {
+    val audio = app.getSystemService(AudioManager::class.java)
+    var held = false; var volume = 0f; var light = 0.5f; var mode = 0 // 1 jasność, 2 głośność, 3 zwijanie
+    var dx = 0f; var dy = 0f; var dragged = false; var scaled = false; var pinch = 1f
+    val taps = GestureDetector(app, object : GestureDetector.SimpleOnGestureListener() {
+      override fun onDown(e: MotionEvent): Boolean {
+        volume = audio.getStreamVolume(3) / audio.getStreamMaxVolume(3).toFloat(); light = app.window.attributes.screenBrightness.takeIf { it >= 0 } ?: 0.5f; mode = 0
+        return true
+      }
+      override fun onSingleTapConfirmed(e: MotionEvent): Boolean { if (mini) expand() else if (!locked) controls(!shown); return true }
+      override fun onDoubleTap(e: MotionEvent): Boolean {
+        if (mini || locked) return true
+        if (abs(e.x - view.width / 2) < view.width / 8) { playPause(); return true }
+        val jump = SKIPS[app.opt("skip", 1)]; val back = e.x < view.width / 2
+        exo.setSeekParameters(SeekParameters.EXACT); exo.seekTo((exo.currentPosition + if (back) -jump * 1000L else jump * 1000L).coerceAtLeast(0))
+        flash(R.drawable.i_skip, if (back) "−$jump s" else "+$jump s", if (back) -1 else 1); return true
+      }
+      override fun onLongPress(e: MotionEvent) {
+        if (mini || scaled) return
+        if (locked) { locked = false; controls(true); app.notice("Odblokowano"); return }
+        val h = HOLDS[app.opt("hold", 1)]; held = true; exo.setPlaybackSpeed(h); flash(R.drawable.i_speed, speedName(h), stay = true)
+      }
+      override fun onScroll(a: MotionEvent?, b: MotionEvent, x: Float, y: Float): Boolean {
+        if (a == null || mini || locked || held || scaled || b.pointerCount > 1) return false
+        if (mode == 0) {
+          if (abs(b.y - a.y) < abs(b.x - a.x) || a.y < app.dp(48)) return false
+          mode = if (a.x > view.width * 0.35f && a.x < view.width * 0.65f) 3 else if (app.opt("swipe", 1) == 0) return false else if (a.x < view.width / 2) 1 else 2
+        }
+        val move = (a.y - b.y) / view.height * 1.4f
+        if (mode == 1) { val l = (light + move).coerceIn(0.01f, 1f); app.window.attributes = app.window.attributes.apply { screenBrightness = l }; flash(R.drawable.i_sun, "${(l * 100).toInt()}%") }
+        if (mode == 2) { val l = (volume + move).coerceIn(0f, 1f); audio.setStreamVolume(3, Math.round(l * audio.getStreamMaxVolume(3)), 0); flash(R.drawable.i_volume, "${(l * 100).toInt()}%") }
+        if (mode == 3) view.translationY = (b.rawY - a.rawY).coerceAtLeast(0f) * 0.5f
+        return true
+      }
+    })
+    val zoomer = ScaleGestureDetector(app, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+      override fun onScaleBegin(d: ScaleGestureDetector): Boolean { scaled = true; pinch = 1f; return !locked }
+      override fun onScale(d: ScaleGestureDetector): Boolean {
+        pinch *= d.scaleFactor
+        if (mini) {
+          val (w0, h0) = miniSize(); miniArea = (miniArea * d.scaleFactor).coerceIn(0.6f, 1.65f); val (w, h) = miniSize()
+          view.translationX -= (w - w0) / 2f; view.translationY -= (h - h0) / 2f; size(w, h)
+        }
+        return true
+      }
+      override fun onScaleEnd(d: ScaleGestureDetector) { if (!mini && !locked) { if (pinch > 1.12f && !zoom) crop(true) else if (pinch < 0.9f && zoom) crop(false) } }
+    })
+    val slop = ViewConfiguration.get(app).scaledTouchSlop; var speedometer: VelocityTracker? = null
+    var sx = 0f; var sy = 0f
+    view.setOnTouchListener { _, e ->
+      // Okienko rusza się pod palcem, więc liczymy współrzędne ekranu.
+      val screen = MotionEvent.obtain(e).apply { offsetLocation(e.rawX - e.x, e.rawY - e.y) }
+      if (e.actionMasked == MotionEvent.ACTION_DOWN) { scaled = false; dragged = false; dx = view.translationX - e.rawX; dy = view.translationY - e.rawY; sx = e.rawX; sy = e.rawY; speedometer = VelocityTracker.obtain(); if (mini) anim?.cancel() }
+      speedometer?.addMovement(screen); zoomer.onTouchEvent(screen); screen.recycle()
+      if (mini && !scaled && e.actionMasked == MotionEvent.ACTION_MOVE) {
+        if (!dragged && Math.hypot((e.rawX - sx).toDouble(), (e.rawY - sy).toDouble()) > slop) dragged = true
+        if (dragged) { view.translationX = e.rawX + dx; view.translationY = e.rawY + dy }
+      }
+      taps.onTouchEvent(e)
+      if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+        if (held) { held = false; exo.setPlaybackSpeed(speed); badge.removeCallbacks(hideBadge); fade(badge, false) }
+        if (mode == 3 && !mini) { mode = 0; if (view.translationY > app.dp(45)) minimize() else view.animate().translationY(0f).setInterpolator(EASE).setDuration(200).start() }
+        else if (mini && (dragged || scaled)) drop(speedometer)
+        speedometer?.recycle(); speedometer = null
+      }
+      true
+    }
+  }
+  private fun drop(v: VelocityTracker?) {
+    v?.computeCurrentVelocity(160)
+    val cx = view.translationX + view.width / 2 + (v?.xVelocity ?: 0f); val i = app.edges
+    val outside = view.translationX + view.width * 0.6f < 0 || view.translationX + view.width * 0.4f > root.width || view.translationY + view.height * 0.4f > root.height - i[3]
+    if (outside) return close()
+    miniLeft = cx < root.width / 2
+    val low = i[1] + app.dp(12); val high = (root.height - i[3] - app.dp(92) - miniSize().second).coerceAtLeast(low + 1)
+    miniY = ((view.translationY + (v?.yVelocity ?: 0f) - low) / (high - low)).coerceIn(0f, 1f); settle(true)
+  }
+
+  // ---- panele ----
+  private fun more() {
+    val v = current ?: return
+    app.sheet(v.title) {
+      if (v.size >= 0) row(R.drawable.i_playlist, "Dodaj do playlisty") { it.close(); app.addToPlaylist(v) }
+      row(R.drawable.i_share, if (v.size < 0) "Wyślij link" else "Wyślij film") { it.close(); app.share(v) }
+      if (v.size >= 0) row(R.drawable.i_link, "Utwórz link") { it.close(); app.confirmLink(v) }
+      if (v.size >= 0) row(R.drawable.i_trash, "Usuń z telefonu", tint = DANGER) { it.close(); app.delete(listOf(v)) }
+      film?.let { f -> if (!f.live) row(R.drawable.i_download, "Pobierz film") { it.close(); app.save(f) } }
+      val sizes = heights(); val f = film
+      if (sizes.size > 1) row(R.drawable.i_tune, "Jakość", if (forced(C.TRACK_TYPE_VIDEO) || exo.videoSize.height == 0) "Zmień" else "Auto (${exo.videoSize.height}p)") { it.close(); quality(sizes) }
+      else if (f != null && f.stream == null && f.options.count { it.ext != "m4a" } > 1) row(R.drawable.i_tune, "Jakość", picked?.label) { it.close(); val o = f.options.filter { x -> x.ext != "m4a" }
+        app.sheet("Jakość") { chips(o.map { x -> x.label }, o.indexOf(picked)) { i -> open(f, o[i], exo.currentPosition) } } }
+      tracks(C.TRACK_TYPE_AUDIO).takeIf { it.size > 1 }?.let { l -> row(R.drawable.i_volume, "Ścieżka dźwiękowa", "Zmień") { it.close(); choose("Ścieżka dźwiękowa", C.TRACK_TYPE_AUDIO, l) } }
+      tracks(C.TRACK_TYPE_TEXT).takeIf { it.isNotEmpty() }?.let { l -> row(R.drawable.i_playlist, "Napisy", "Zmień") { it.close(); choose("Napisy", C.TRACK_TYPE_TEXT, l) } }
+      row(R.drawable.i_repeat, "Powtarzanie", toggle = exo.repeatMode == ExoPlayer.REPEAT_MODE_ONE) {
+        val on = exo.repeatMode != ExoPlayer.REPEAT_MODE_ONE; exo.repeatMode = if (on) ExoPlayer.REPEAT_MODE_ONE else ExoPlayer.REPEAT_MODE_OFF; on
+      }
+    }
+  }
+  private fun tracks(type: Int) = exo.currentTracks.groups.filter { it.type == type && it.isSupported }
+  private fun forced(type: Int) = exo.trackSelectionParameters.overrides.values.any { it.type == type }
+  /** Wysokość obrazu -> numer wersji w transmisji. */
+  private fun heights() = tracks(C.TRACK_TYPE_VIDEO).firstOrNull()?.let { g -> (0 until g.length).filter { g.isTrackSupported(it) && g.getTrackFormat(it).height > 0 }.sortedByDescending { g.getTrackFormat(it).bitrate }.distinctBy { g.getTrackFormat(it).height }.sortedByDescending { g.getTrackFormat(it).height }.map { g.getTrackFormat(it).height to it } } ?: emptyList()
+  private fun quality(sizes: List<Pair<Int, Int>>) = app.sheet("Jakość") {
+    val g = tracks(C.TRACK_TYPE_VIDEO).first(); val on = exo.trackSelectionParameters.overrides[g.mediaTrackGroup]?.trackIndices?.firstOrNull()
+    chips(listOf("Auto") + sizes.map { "${it.first}p" }, sizes.indexOfFirst { it.second == on } + 1) { i ->
+      exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO).apply { if (i > 0) addOverride(TrackSelectionOverride(g.mediaTrackGroup, sizes[i - 1].second)) }.build()
+    }
+  }
+  private fun choose(name: String, type: Int, list: List<Tracks.Group>) = app.sheet(name) {
+    fun set(g: Tracks.Group?) { exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon().clearOverridesOfType(type).setTrackTypeDisabled(type, g == null).apply { if (g != null) addOverride(TrackSelectionOverride(g.mediaTrackGroup, 0)) }.build() }
+    if (type == C.TRACK_TYPE_TEXT) row(R.drawable.i_close, "Bez napisów") { set(null); it.close() }
+    list.forEachIndexed { i, g -> val f = g.getTrackFormat(0); val text = f.label ?: f.language?.let { java.util.Locale.forLanguageTag(it).getDisplayLanguage(java.util.Locale("pl")).replaceFirstChar { c -> c.uppercase() } }?.takeIf { it.isNotBlank() } ?: "Ścieżka ${i + 1}"
+      row(if (g.isSelected) R.drawable.i_check else R.drawable.i_volume, text, tint = if (g.isSelected) accent else TEXT) { set(g); it.close() } }
+  }
+  private fun sleepTimer() = app.sheet("Wyłącznik czasowy") {
+    val m = listOf(0, 15, 30, 60)
+    if (sleepAt > 0) note("Film zatrzyma się za ${(sleepAt - System.currentTimeMillis()) / 60000 + 1} min")
+    chips(listOf("Wyłącz", "15 min", "30 min", "60 min"), if (sleepAt == 0L) 0 else -1) { sleepAt = if (it == 0) 0 else System.currentTimeMillis() + m[it] * 60_000L; refresh() }
+  }
+
+  // ---- obraz w obrazie ----
+  fun pip() {
+    if (current == null) return
+    val s = exo.videoSize; val w = s.width.coerceAtLeast(1); val h = s.height.coerceAtLeast(1)
+    val ratio = if (s.width == 0) Rational(16, 9) else if (w * 100L > h * 238L) Rational(238, 100) else if (w * 238L < h * 100L) Rational(100, 238) else Rational(w, h)
+    runCatching { app.enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(ratio).build()) }
+  }
+  fun pipChanged(on: Boolean) {
+    if (current == null) return
+    mini = false; miniBar.visibility = View.GONE; fill()
+    if (on) { chrome.animate().cancel(); chrome.visibility = View.GONE } else controls(true)
+  }
+  fun release() { released = true; exo.release() }
+
+  companion object {
+    val SKIPS = listOf(5, 10, 15, 30); val HOLDS = listOf(1.5f, 2f, 3f); val SPEEDS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)
+    fun speedName(s: Float) = "${if (s % 1 == 0f) s.toInt().toString() else s.toString().replace('.', ',')}×"
+    fun clock(ms: Long): String = android.text.format.DateUtils.formatElapsedTime(ms / 1000).removePrefix("0")
+  }
+}
